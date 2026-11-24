@@ -1,0 +1,35 @@
+{
+  "name": "metpoker/core",
+  "description": "MetPoker framework-independent Texas Hold'em domain engine",
+  "type": "project",
+  "license": "proprietary",
+  "require": {
+    "php": "^8.2"
+  },
+  "require-dev": {
+    "phpunit/phpunit": "^11.5"
+  },
+  "autoload": {
+    "psr-4": {
+      "MetPoker\\": "src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "MetPoker\\Tests\\": "tests/"
+    }
+  },
+  "config": {
+    "platform": {
+      "php": "8.2.0"
+    },
+    "sort-packages": true,
+    "allow-plugins": false
+  },
+  "scripts": {
+    "test": "php vendor/bin/phpunit",
+    "test:unit": "php vendor/bin/phpunit --exclude-group simulation",
+    "test:simulation": "php vendor/bin/phpunit --group simulation",
+    "scenarios": "php tests/run-scenarios.php"
+  }
+}

@@ -4,7 +4,7 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ## 当前状态
 
-当前完成至 **Phase 1A.1：设计契约修正与开发环境检查**。仓库中仍无可运行游戏、数据库或页面；不得把文档中的接口草案和“待实现验收”案例视为已经实现或测试通过。六项产品决策已经项目所有者确认，但在再次完成架构审查前不得进入 Phase 1B。
+当前已完成 **Phase 1B：德州扑克核心引擎及规则自动化测试** 的本地实现，等待项目所有者与架构复审。仓库已有可独立运行和测试的纯 PHP 规则引擎，但仍没有 HTTP/WebSocket 服务、数据库、账号系统、机器人策略或 Vue 游戏页面，因此还不是可通过网页游玩的完整产品。未经确认不得进入 Phase 1C。
 
 ## 技术栈
 
@@ -19,9 +19,10 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 ## 目录
 
 ```text
-backend/                 PHP 后端与测试的预留目录
-  src/                   Domain、Application、Infrastructure、Realtime
-  tests/                 后端自动化测试
+backend/                 Composer 项目
+  src/Domain/Poker/      框架无关的德州扑克核心引擎
+  src/Infrastructure/    生产安全随机源适配器
+  tests/                 PHPUnit 单元、回归、固定牌序与随机模拟
 database/migrations/     后续版本化迁移（Phase 1A 不创建数据库）
 frontend/src/            Vue 前端的预留目录
 docs/                    产品、架构、协议、安全与验收契约
@@ -31,6 +32,7 @@ docs/                    产品、架构、协议、安全与验收契约
 
 - [产品需求](docs/PRD.md)
 - [总体架构](docs/ARCHITECTURE.md)
+- [核心引擎使用说明](docs/ENGINE.md)
 - [扑克规则](docs/POKER_RULES.md)
 - [机器人设计](docs/BOT_DESIGN.md)
 - [数据库设计](docs/DATABASE.md)
@@ -41,6 +43,7 @@ docs/                    产品、架构、协议、安全与验收契约
 - [开发与部署规划](docs/DEPLOYMENT.md)
 - [决策记录](docs/DECISIONS.md)
 - [开发路线](docs/ROADMAP.md)
+- [Phase 1B 实现与测试报告](docs/reviews/PHASE_1B_REPORT.md)
 
 ## 开发原则
 
@@ -50,6 +53,20 @@ docs/                    产品、架构、协议、安全与验收契约
 4. 管理员无牌局内特权，不得查看未公开牌、操纵发牌、底池或机器人行动。
 5. 每一阶段达到验收条件并经确认后，才进入下一阶段。
 
-Phase 1A.1 还固定了短码全押、无人可回应加注、烧牌/发牌、强制改密、游客房主、私有历史牌、行动轮次令牌和重连投影等边界。审查修复矩阵见 [Phase 1A.1 审查记录](docs/reviews/PHASE_1A_1_REVIEW.md)。
+## 核心引擎测试
+
+在 `backend` 目录安装锁定依赖并运行：
+
+```text
+composer install
+composer test
+composer test:unit
+composer test:simulation
+composer scenarios
+```
+
+`test:simulation` 使用固定种子运行至少 10,000 手随机合法牌局；`scenarios` 输出三组可重复的验收牌局。Composer 的 `platform.php` 固定为 8.2.0，防止本机较新 PHP 解析出不兼容依赖。详细接口与边界见 [核心引擎说明](docs/ENGINE.md)。
+
+Phase 1A.1 固定的短码全押、无人可回应加注、烧牌/发牌、私有牌边界和账目口径已在 Phase 1B 的 Domain 测试中落实；账号、协议、数据库与恢复案例仍属于后续阶段。审查修复矩阵见 [Phase 1A.1 审查记录](docs/reviews/PHASE_1A_1_REVIEW.md)。
 
 本仓库暂不附带开源许可证；许可证选择由项目所有者后续确认。

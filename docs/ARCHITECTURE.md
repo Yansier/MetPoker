@@ -74,7 +74,7 @@ HTTP 会话完成认证，WS 连接使用短时一次性票据。连接绑定 ac
 
 ## 8. 机器人扩展点
 
-`BotStrategy::decide(BotDecisionContext): BotDecision` 返回动作意图，不直接修改桌状态。应用层在随机 1–3 秒后把意图作为普通 `Act` 命令提交；若版本变化则丢弃并重新评估。策略实现可替换，但首版只允许本地规则策略，不设计外部 AI 或训练管线。
+`BotStrategy::decide(BotDecisionContext): BotDecision` 返回动作意图，不直接修改桌状态。应用层在随机 1–3 秒后把意图作为普通 `Act` 命令提交；仅当 `hand_id + turn_id + acting_player_id + timer_generation` 不再匹配时丢弃并重新评估，旁观者加入等无关版本变化不取消任务。策略实现可替换，但首版只允许本地规则策略，不设计外部 AI 或训练管线。
 
 ## 9. 可观测性与运维
 
