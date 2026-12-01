@@ -4,7 +4,7 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ## 当前状态
 
-**Phase 1B.1** 已完成核心引擎边界修复和测试强化，等待 Met 对 Phase 1B 最终复审。仓库提供可独立运行和测试的纯 PHP 扑克规则引擎。进入 Phase 1C 需项目所有者明确指令。
+**Phase 1C** 包含纯 PHP 扑克规则引擎、六类性格与三档难度的基础机器人策略，以及离线模拟工具。交付后等待 Met 审查。进入 Phase 2A 需项目所有者明确指令。
 
 ## 技术栈
 
@@ -21,6 +21,8 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 ```text
 backend/                 Composer 项目
   src/Domain/Poker/      框架无关的德州扑克核心引擎
+  src/Domain/Bot/        基础策略、评估、配置及再买入计划
+  src/Application/Bot/   受限投影及动作提交前校验
   src/Infrastructure/    生产安全随机源适配器
   tests/                 PHPUnit 单元、回归、固定牌序与随机模拟
 database/migrations/     后续版本化迁移（Phase 1A 不创建数据库）
@@ -45,6 +47,7 @@ docs/                    产品、架构、协议、安全与验收契约
 - [开发路线](docs/ROADMAP.md)
 - [Phase 1B 实现与测试报告](docs/reviews/PHASE_1B_REPORT.md)
 - [Phase 1B.1 修复与复审报告](docs/reviews/PHASE_1B_1_REPORT.md)
+- [Phase 1C 实现与验收报告](docs/reviews/PHASE_1C_REPORT.md)
 
 ## 开发原则
 
@@ -64,6 +67,7 @@ composer test
 composer test:unit
 composer test:simulation
 composer scenarios
+composer bots:simulate
 ```
 
 `test:simulation` 使用固定种子运行 10,000 手原始回归和 5,000 手强化边界牌局，在活跃行动轮次注入非法命令。`scenarios` 输出三组可重复的验收牌局。Composer 的 `platform.php` 固定为 8.2.0。详细接口与边界见 [核心引擎说明](docs/ENGINE.md)。

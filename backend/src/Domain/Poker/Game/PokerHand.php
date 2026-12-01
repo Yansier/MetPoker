@@ -260,6 +260,10 @@ final class PokerHand
     public function lastFullRaiseSize(): int { return $this->lastFullRaiseSize; }
     public function remainingDeckCount(): int { return $this->deck->remaining(); }
     public function burnedCardCount(): int { return count($this->burned); }
+    /** @return array<int, string> Occupied seat number to player ID. */
+    public function publicSeats(): array { return $this->playerIdBySeat; }
+    /** @return array{small: int, big: int} */
+    public function blinds(): array { return ['small' => $this->smallBlind, 'big' => $this->bigBlind]; }
     /** @return list<string> */
     public function boardCodes(): array { return array_map(static fn (Card $card): string => $card->code(), $this->board); }
     public function settlement(): ?SettlementResult { return $this->settlementResult; }

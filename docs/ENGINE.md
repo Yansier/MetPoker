@@ -101,9 +101,10 @@ composer test
 composer test:unit
 composer test:simulation
 composer scenarios
+composer bots:simulate
 ```
 
-测试固定牌序只通过测试辅助类构造。生产应用不得接受客户端牌序或种子。最新测试数据和运行时兼容性状态见 [Phase 1B.1 修复与复审报告](reviews/PHASE_1B_1_REPORT.md)。
+测试固定牌序只通过测试辅助类构造。生产应用不得接受客户端牌序或种子。策略与引擎回归数据见 [Phase 1C 实现与验收报告](reviews/PHASE_1C_REPORT.md)。
 
 ## 7. Phase 1B 稳定接口
 
@@ -115,3 +116,7 @@ composer scenarios
 - `ButtonSelector` / `SeatOrder`：房间层下一手按钮与座位顺序计算。
 
 这些接口不承诺网络 DTO、持久化 schema 或跨进程幂等；相应职责属于后续 Application、Realtime 与数据库阶段。
+
+## 8. 机器人调用
+
+应用层以 `PokerHand::publicSeats()`、`blinds()` 及已有只读接口构造当前行动者的 `BotDecisionContext`。`RuleBasedBotStrategy` 返回意图后，由 `BotDecisionRunner` 复验行动身份和最新合法边界并转换为 `PlayerAction`，最终通过 `PokerHand::act()` 执行。详细字段和离线模拟见 [机器人设计](BOT_DESIGN.md)。

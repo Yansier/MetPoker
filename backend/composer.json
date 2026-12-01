@@ -30,6 +30,7 @@
     "test": "php vendor/bin/phpunit",
     "test:unit": "php vendor/bin/phpunit --exclude-group simulation",
     "test:simulation": "php vendor/bin/phpunit --group simulation",
-    "scenarios": "php tests/run-scenarios.php"
+    "scenarios": "php tests/run-scenarios.php",
+    "bots:simulate": "php tests/run-bot-simulation.php"
   }
 }
