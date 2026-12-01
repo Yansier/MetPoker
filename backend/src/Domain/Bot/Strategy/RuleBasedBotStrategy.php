@@ -11,6 +11,7 @@ use MetPoker\Domain\Bot\Decision\BotDecisionValidator;
 use MetPoker\Domain\Bot\Evaluation\EquityEstimator;
 use MetPoker\Domain\Bot\Evaluation\PostflopEvaluator;
 use MetPoker\Domain\Bot\Evaluation\PreflopEvaluator;
+use MetPoker\Domain\Bot\Evaluation\RiverShowdownProof;
 use MetPoker\Domain\Bot\Profile\BotDifficulty;
 use MetPoker\Domain\Poker\Betting\ActionType;
 use MetPoker\Domain\Poker\Betting\AllInCategory;
@@ -23,6 +24,7 @@ final class RuleBasedBotStrategy implements BotStrategy
         private readonly PostflopEvaluator $postflop = new PostflopEvaluator(),
         private readonly EquityEstimator $equity = new EquityEstimator(),
         private readonly BotDecisionValidator $validator = new BotDecisionValidator(),
+        private readonly RiverShowdownProof $riverProof = new RiverShowdownProof(),
     ) {
     }
 
@@ -30,6 +32,14 @@ final class RuleBasedBotStrategy implements BotStrategy
     {
         $preflop = $context->phase === HandPhase::Preflop;
         $postflop = $preflop ? null : $this->postflop->evaluate($context);
+        if ($context->phase === HandPhase::River && $postflop !== null) {
+            $guaranteedPayout = $this->riverProof->guaranteedCallPayout($context, $postflop);
+            if ($guaranteedPayout !== null && $guaranteedPayout > $context->legal->actualCallAmount) {
+                $decision = $this->passiveDecision($context, true, 0);
+                $this->validator->validate($decision, $context);
+                return $decision;
+            }
+        }
         $strength = $postflop?->strength ?? $this->preflop->evaluate($context);
         $draw = $postflop !== null && ($postflop->flushDraw || $postflop->openEnded || $postflop->gutshot);
         $wetBoard = $postflop !== null && ($postflop->boardPaired || $postflop->boardFlushThreat || $postflop->boardStraightThreat);

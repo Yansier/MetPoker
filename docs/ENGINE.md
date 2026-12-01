@@ -104,7 +104,7 @@ composer scenarios
 composer bots:simulate
 ```
 
-测试固定牌序只通过测试辅助类构造。生产应用不得接受客户端牌序或种子。策略与引擎回归数据见 [Phase 1C 实现与验收报告](reviews/PHASE_1C_REPORT.md)。
+测试固定牌序只通过测试辅助类构造。生产应用不得接受客户端牌序或种子。策略与引擎回归数据见 [Phase 1C.1 河牌跟弃边界复审报告](reviews/PHASE_1C_1_REPORT.md)。
 
 ## 7. Phase 1B 稳定接口
 

@@ -4,7 +4,7 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ## 当前状态
 
-**Phase 1C** 包含纯 PHP 扑克规则引擎、六类性格与三档难度的基础机器人策略，以及离线模拟工具。交付后等待 Met 审查。进入 Phase 2A 需项目所有者明确指令。
+**Phase 1C.1** 已完成确定河牌结果的跟弃边界修复，等待 Met 最终复审。仓库提供纯 PHP 扑克规则引擎、六类性格与三档难度的机器人策略及离线模拟工具。进入 Phase 2A 需项目所有者明确指令。
 
 ## 技术栈
 
@@ -48,6 +48,7 @@ docs/                    产品、架构、协议、安全与验收契约
 - [Phase 1B 实现与测试报告](docs/reviews/PHASE_1B_REPORT.md)
 - [Phase 1B.1 修复与复审报告](docs/reviews/PHASE_1B_1_REPORT.md)
 - [Phase 1C 实现与验收报告](docs/reviews/PHASE_1C_REPORT.md)
+- [Phase 1C.1 河牌跟弃边界复审报告](docs/reviews/PHASE_1C_1_REPORT.md)
 
 ## 开发原则
 

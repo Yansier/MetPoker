@@ -10,6 +10,8 @@ use MetPoker\Domain\Bot\Evaluation\EquityEstimator;
 use MetPoker\Domain\Bot\Evaluation\PairPosition;
 use MetPoker\Domain\Bot\Evaluation\PostflopEvaluator;
 use MetPoker\Domain\Bot\Evaluation\PreflopEvaluator;
+use MetPoker\Domain\Bot\Evaluation\RiverShowdownBound;
+use MetPoker\Domain\Bot\Evaluation\RiverShowdownProof;
 use MetPoker\Domain\Bot\Evaluation\UnknownCardSampler;
 use MetPoker\Domain\Bot\Profile\BotDifficulty;
 use MetPoker\Domain\Bot\Profile\BotPersonality;
@@ -21,6 +23,7 @@ use MetPoker\Domain\Poker\Card\Card;
 use MetPoker\Domain\Poker\Contracts\RandomSource;
 use MetPoker\Domain\Poker\Game\HandPhase;
 use MetPoker\Domain\Poker\HandEvaluation\HandCategory;
+use MetPoker\Domain\Poker\HandEvaluation\HandEvaluator;
 use MetPoker\Tests\Support\SeededRandomSource;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -171,6 +174,159 @@ final class BotEvaluationTest extends TestCase
         self::assertEqualsWithDelta(1 / 6, $sixWay->equity, 0.000001);
     }
 
+    public static function riverProofCases(): iterable
+    {
+        yield 'private royal in hearts' => [
+            ['AH', 'KH'], ['QH', 'JH', 'TH', '7S', '8S'], 'GuaranteedWin',
+        ];
+        yield 'public royal in clubs' => [
+            ['2C', '3D'], ['AC', 'KC', 'QC', 'JC', 'TC'], 'GuaranteedTie',
+        ];
+        yield 'private nonroyal straight flush with blockers' => [
+            ['9S', 'TS'], ['6S', '7S', '8S', 'AH', 'KD'], 'GuaranteedWin',
+        ];
+        yield 'a six-high straight flush improves the public wheel' => [
+            ['6D', 'KS'], ['AD', '2D', '3D', '4D', '5D'], 'GuaranteedWin',
+        ];
+        yield 'a stronger straight flush remains possible' => [
+            ['6H', '7H'], ['8H', '9H', 'TH', 'AC', 'KD'], null, ['JH', 'QH'],
+        ];
+        yield 'shared quads with an available matching ace' => [
+            ['AS', 'AH'], ['7S', '7H', '7D', '7C', '4D'], 'CannotLose',
+        ];
+        yield 'shared quads with a public highest kicker' => [
+            ['2C', '3D'], ['7S', '7H', '7D', '7C', 'AD'], 'GuaranteedTie',
+        ];
+        yield 'shared quads with a non-highest kicker' => [
+            ['KS', '5D'], ['7S', '7H', '7D', '7C', '4D'], null, ['AS', '2H'],
+        ];
+        yield 'hero completes quads and blocks an opposing match' => [
+            ['KS', 'KH'], ['KD', 'KC', 'AD', 'QC', '2H'], 'GuaranteedWin',
+        ];
+        yield 'higher quads are possible' => [
+            ['KS', 'KH'], ['KD', 'KC', 'AD', 'AC', '2H'], null, ['AS', 'AH'],
+        ];
+        yield 'a straight flush can beat quads' => [
+            ['7H', '7D'], ['7S', '7C', '8S', '9S', 'AH'], null, ['TS', 'JS'],
+        ];
+        yield 'an ordinary flush can be beaten' => [
+            ['9S', '8S'], ['2S', '7S', 'TS', 'KC', 'KD'], null, ['AS', 'QS'],
+        ];
+        yield 'an ordinary straight can be beaten' => [
+            ['9C', '3D'], ['6C', '7S', '8H', 'TD', '2H'], null, ['JS', '9H'],
+        ];
+    }
+
+    #[DataProvider('riverProofCases')]
+    public function testRiverProofClassifiesOnlyProvableHands(
+        array $hole,
+        array $board,
+        ?string $expected,
+        ?array $strongerOpponent = null,
+    ): void {
+        $context = $this->context($hole, $board);
+        $assessment = (new PostflopEvaluator())->evaluate($context);
+        self::assertSame($expected, (new RiverShowdownProof())->classify($context, $assessment)?->name);
+        if ($strongerOpponent !== null) {
+            $witness = (new HandEvaluator())->evaluate([
+                ...$context->board, ...array_map(Card::fromString(...), $strongerOpponent),
+            ]);
+            self::assertGreaterThan(0, $witness->compareTo($assessment->rank));
+        }
+    }
+
+    public function testAllWinningSamplesDoNotProveUnbeatableRiverStraightFlush(): void
+    {
+        $hole = ['6H', '7H'];
+        $board = ['8H', '9H', 'TH', 'AC', 'KD'];
+        $pool = (new UnknownCardSampler())->pool(array_map(Card::fromString(...), [...$hole, ...$board]));
+        $codes = array_map(static fn (Card $card): string => $card->code(), $pool);
+        $first = (int) array_search('2C', $codes, true);
+        $second = (int) array_search('3D', $codes, true);
+        $sampling = new class ($first, $second) implements RandomSource {
+            public function __construct(private readonly int $first, private readonly int $second)
+            {
+            }
+
+            public function nextInt(int $minimum, int $maximum): int
+            {
+                return $minimum === 0 ? $this->first : ($this->second === 0 ? $this->first : $this->second);
+            }
+        };
+        $context = $this->context($hole, $board, sampling: $sampling, riverBet: 700);
+        $sample = (new EquityEstimator())->estimate($context, 20);
+        self::assertSame(20, $sample->wins);
+        self::assertSame(1.0, $sample->winRate);
+        self::assertSame(1.0, $sample->equity);
+
+        $assessment = (new PostflopEvaluator())->evaluate($context);
+        $opponent = (new HandEvaluator())->evaluate([
+            ...$context->board, Card::fromString('JH'), Card::fromString('QH'),
+        ]);
+        self::assertGreaterThan(0, $opponent->compareTo($assessment->rank));
+        $proof = new RiverShowdownProof();
+        self::assertNull($proof->classify($context, $assessment));
+        self::assertNull($proof->guaranteedCallPayout($context, $assessment));
+    }
+
+    public function testNonRoyalCertificatesAgreeWithAllCompatibleOpponentHands(): void
+    {
+        $cases = [
+            [['9S', 'TS'], ['6S', '7S', '8S', 'AH', 'KD'], RiverShowdownBound::GuaranteedWin],
+            [['AS', 'AH'], ['7S', '7H', '7D', '7C', '4D'], RiverShowdownBound::CannotLose],
+        ];
+        $evaluator = new HandEvaluator();
+        $postflop = new PostflopEvaluator();
+        $proof = new RiverShowdownProof();
+        $sampler = new UnknownCardSampler();
+        foreach ($cases as [$hole, $board, $expected]) {
+            $context = $this->context($hole, $board);
+            $assessment = $postflop->evaluate($context);
+            $pool = $sampler->pool([...$context->holeCards, ...$context->board]);
+            self::assertCount(45, $pool);
+            $worse = $tied = $better = 0;
+            for ($first = 0; $first < count($pool) - 1; ++$first) {
+                for ($second = $first + 1; $second < count($pool); ++$second) {
+                    $opponent = $evaluator->evaluate([...$context->board, $pool[$first], $pool[$second]]);
+                    $comparison = $opponent->compareTo($assessment->rank);
+                    $worse += (int) ($comparison < 0);
+                    $tied += (int) ($comparison === 0);
+                    $better += (int) ($comparison > 0);
+                }
+            }
+            self::assertSame(990, $worse + $tied + $better);
+            self::assertSame(0, $better);
+            self::assertGreaterThan(0, $worse);
+            self::assertSame($expected === RiverShowdownBound::CannotLose, $tied > 0);
+            self::assertSame($expected, $proof->classify($context, $assessment));
+        }
+    }
+
+    public function testPublicRoyalPayoutUsesMatchedShortCallAndDeclinesThreeDealtSeats(): void
+    {
+        $hole = ['2C', '3D'];
+        $board = ['AS', 'KS', 'QS', 'JS', 'TS'];
+        $evaluator = new PostflopEvaluator();
+        $proof = new RiverShowdownProof();
+        $headsUp = $this->context($hole, $board, stack: 250, riverBet: 800);
+        $assessment = $evaluator->evaluate($headsUp);
+        self::assertSame(800, $headsUp->legal->callAmount);
+        self::assertSame(250, $headsUp->legal->actualCallAmount);
+        self::assertSame(RiverShowdownBound::GuaranteedTie, $proof->classify($headsUp, $assessment));
+        self::assertSame(270, $proof->guaranteedCallPayout($headsUp, $assessment));
+
+        foreach ([false, true] as $thirdSeatFolded) {
+            $multi = $this->context($hole, $board, opponents: 2, riverBet: 400, lastOpponentFolded: $thirdSeatFolded);
+            self::assertSame($thirdSeatFolded ? 1 : 2, $multi->opponentCount());
+            $assessment = $evaluator->evaluate($multi);
+            self::assertSame(RiverShowdownBound::GuaranteedTie, $proof->classify($multi, $assessment));
+            self::assertNull($proof->guaranteedCallPayout($multi, $assessment));
+        }
+
+        $noCall = $this->context($hole, $board);
+        self::assertNull($proof->guaranteedCallPayout($noCall, $evaluator->evaluate($noCall)));
+    }
+
     public function testEquityUsesOnlySamplingRandomWithStrictSampleAndCardBudget(): void
     {
         $sampling = new class implements RandomSource {
@@ -219,6 +375,8 @@ final class BotEvaluationTest extends TestCase
         int $stack = 2_000,
         ?RandomSource $sampling = null,
         ?RandomSource $decision = null,
+        int $riverBet = 0,
+        bool $lastOpponentFolded = false,
     ): BotDecisionContext {
         $phase = match (count($board)) {
             0 => HandPhase::Preflop,
@@ -230,17 +388,29 @@ final class BotEvaluationTest extends TestCase
         $players = [new BotPublicPlayer('hero', 1, $stack, $preflop ? 10 : 0, 20, false, false)];
         for ($other = 1; $other <= $opponents; ++$other) {
             $posted = $preflop && $other === 1 ? 20 : 0;
-            $players[] = new BotPublicPlayer('opponent-' . $other, 3 * $other + 1, $stack, $posted, 20, false, false);
+            $bet = $other === 1 ? $riverBet : 0;
+            $players[] = new BotPublicPlayer(
+                'opponent-' . $other, 3 * $other + 1, $stack, $posted + $bet, 20 + $bet,
+                $lastOpponentFolded && $other === $opponents, false,
+            );
         }
         $legal = $preflop
             ? new LegalActions([ActionType::Fold, ActionType::Call, ActionType::Raise, ActionType::AllIn],
                 10, 10, null, 40, $stack + 10, true, true, AllInCategory::FullRaise)
             : new LegalActions([ActionType::Check, ActionType::Bet, ActionType::AllIn],
                 0, 0, 20, null, $stack, true, true, AllInCategory::FullOpeningBet);
+        if ($riverBet > 0) {
+            $usesStack = $stack <= $riverBet;
+            $legal = new LegalActions(
+                $usesStack ? [ActionType::Fold, ActionType::Call, ActionType::AllIn] : [ActionType::Fold, ActionType::Call],
+                $riverBet, min($riverBet, $stack), null, null, $stack, true, true,
+                $usesStack ? ($stack < $riverBet ? AllInCategory::ShortCall : AllInCategory::FullCall) : null,
+            );
+        }
         return new BotDecisionContext(
             'evaluation-hand', 'evaluation-turn', 'hero', array_map(Card::fromString(...), $hole),
-            array_map(Card::fromString(...), $board), $phase, 1, 1, 10, 20, $players, 20 * count($players),
-            $preflop ? 20 : 0, $legal, BotProfile::defaults(BotPersonality::Balanced, BotDifficulty::Normal),
+            array_map(Card::fromString(...), $board), $phase, 1, 1, 10, 20, $players, 20 * count($players) + $riverBet,
+            $preflop ? 20 : $riverBet, $legal, BotProfile::defaults(BotPersonality::Balanced, BotDifficulty::Normal),
             $decision ?? new SeededRandomSource(34), $sampling ?? new SeededRandomSource(73),
         );
     }
