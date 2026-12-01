@@ -4,7 +4,7 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ## 当前状态
 
-当前已完成 **Phase 1B：德州扑克核心引擎及规则自动化测试** 的本地实现，等待项目所有者与架构复审。仓库已有可独立运行和测试的纯 PHP 规则引擎，但仍没有 HTTP/WebSocket 服务、数据库、账号系统、机器人策略或 Vue 游戏页面，因此还不是可通过网页游玩的完整产品。未经确认不得进入 Phase 1C。
+**Phase 1B.1** 已完成核心引擎边界修复和测试强化，等待 Met 对 Phase 1B 最终复审。仓库提供可独立运行和测试的纯 PHP 扑克规则引擎。进入 Phase 1C 需项目所有者明确指令。
 
 ## 技术栈
 
@@ -44,6 +44,7 @@ docs/                    产品、架构、协议、安全与验收契约
 - [决策记录](docs/DECISIONS.md)
 - [开发路线](docs/ROADMAP.md)
 - [Phase 1B 实现与测试报告](docs/reviews/PHASE_1B_REPORT.md)
+- [Phase 1B.1 修复与复审报告](docs/reviews/PHASE_1B_1_REPORT.md)
 
 ## 开发原则
 
@@ -65,7 +66,7 @@ composer test:simulation
 composer scenarios
 ```
 
-`test:simulation` 使用固定种子运行至少 10,000 手随机合法牌局；`scenarios` 输出三组可重复的验收牌局。Composer 的 `platform.php` 固定为 8.2.0，防止本机较新 PHP 解析出不兼容依赖。详细接口与边界见 [核心引擎说明](docs/ENGINE.md)。
+`test:simulation` 使用固定种子运行 10,000 手原始回归和 5,000 手强化边界牌局，在活跃行动轮次注入非法命令。`scenarios` 输出三组可重复的验收牌局。Composer 的 `platform.php` 固定为 8.2.0。详细接口与边界见 [核心引擎说明](docs/ENGINE.md)。
 
 Phase 1A.1 固定的短码全押、无人可回应加注、烧牌/发牌、私有牌边界和账目口径已在 Phase 1B 的 Domain 测试中落实；账号、协议、数据库与恢复案例仍属于后续阶段。审查修复矩阵见 [Phase 1A.1 审查记录](docs/reviews/PHASE_1A_1_REVIEW.md)。
 

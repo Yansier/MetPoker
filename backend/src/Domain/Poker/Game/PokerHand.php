@@ -21,7 +21,7 @@ use MetPoker\Domain\Poker\Table\SeatOrder;
 
 final class PokerHand
 {
-    /** @var array<string, PlayerState> */
+    /** @var array<int|string, PlayerState> PHP can coerce numeric map keys; PlayerState holds the string ID. */
     private array $players = [];
     /** @var array<int, string> */
     private array $playerIdBySeat = [];
@@ -70,13 +70,16 @@ final class PokerHand
         Deck $deck,
         ?SettlementService $settlementService = null,
     ): self {
+        if ($deck->remaining() !== 52) {
+            throw new \InvalidArgumentException('A new hand requires an unconsumed 52-card deck.');
+        }
         $hand = new self(
             $handId,
             $seats,
             $buttonSeat,
             $smallBlind,
             $bigBlind,
-            $deck,
+            clone $deck,
             $settlementService ?? new SettlementService(),
         );
         $hand->begin();
@@ -374,7 +377,7 @@ final class PokerHand
             $this->settle(EndReason::Uncontested, false);
             return;
         }
-        if ($this->roundComplete()) {
+        if ($this->noFurtherBettingPossible() || $this->roundComplete()) {
             $this->finishRound();
             return;
         }
@@ -514,9 +517,6 @@ final class PokerHand
         $target = ChipAmount::add($player->roundCommitted, $player->stack);
         if ($target <= $effectiveBet) {
             return $target < $effectiveBet ? AllInCategory::ShortCall : AllInCategory::FullCall;
-        }
-        if ($target <= $this->currentBet) {
-            return AllInCategory::FullCall;
         }
         if (!$hasResponder || !$raiseReopened) {
             return null;

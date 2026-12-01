@@ -12,6 +12,7 @@ use MetPoker\Domain\Poker\Game\HandPhase;
 use MetPoker\Domain\Poker\Game\PokerHand;
 use MetPoker\Domain\Poker\Table\Seat;
 use MetPoker\Tests\Support\SeededRandomSource;
+use MetPoker\Tests\Support\SimulationAudit;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 
@@ -25,6 +26,8 @@ final class TenThousandHandsTest extends TestCase
     public function testTenThousandSeededRandomLegalHandsPreserveCoreInvariants(): void
     {
         $random = new SeededRandomSource(self::SEED);
+        $started = microtime(true);
+        $audit = new SimulationAudit(self::SEED);
         $coverage = array_fill_keys([
             'fold', 'check', 'call', 'bet', 'raise', 'all_in',
             'short_all_in', 'multiway_all_in', 'side_pot', 'tie', 'early_settlement',
@@ -48,6 +51,7 @@ final class TenThousandHandsTest extends TestCase
                 $seatNumber += $random->nextInt(1, 3);
             }
             $buttonIndex = $random->nextInt(0, $count - 1);
+            $button = $seats[$buttonIndex]->seatNumber;
             $handId = "sim-{$handNumber}";
             $commands = [];
             $allInsThisHand = 0;
@@ -56,13 +60,15 @@ final class TenThousandHandsTest extends TestCase
                 $hand = PokerHand::start(
                     $handId,
                     $seats,
-                    $seats[$buttonIndex]->seatNumber,
+                    $button,
                     $smallBlind,
                     $bigBlind,
                     Deck::shuffled($random),
                 );
 
                 for ($actionNumber = 0; $hand->phase() !== HandPhase::Settled; ++$actionNumber) {
+                    $audit->verifyActionLimit($actionNumber);
+                    $audit->verifyTurn($hand, $seats, $bigBlind, $commands);
                     self::assertLessThan(self::ACTION_LIMIT, $actionNumber, $this->context($handNumber, $seats, $commands));
                     $legal = $hand->legalActions();
                     self::assertNotEmpty($legal->types, $this->context($handNumber, $seats, $commands));
@@ -114,8 +120,10 @@ final class TenThousandHandsTest extends TestCase
                 } catch (InvalidAction) {
                     self::assertSame($before, [$hand->remainingDeckCount(), $hand->settlement()]);
                 }
+                $audit->verifySettlement($hand, $seats, $smallBlind, $bigBlind);
             } catch (\Throwable $exception) {
-                self::fail($exception::class . ': ' . $exception->getMessage() . "\n" . $this->context($handNumber, $seats, $commands));
+                self::fail($exception::class . ': ' . $exception->getMessage()
+                    . "\nButton={$button}, blinds={$smallBlind}/{$bigBlind}\n" . $this->context($handNumber, $seats, $commands));
             }
         }
 
@@ -123,6 +131,7 @@ final class TenThousandHandsTest extends TestCase
         foreach ($coverage as $name => $count) {
             self::assertGreaterThan(0, $count, "Random simulation did not cover {$name}; seed=" . self::SEED);
         }
+        $audit->finish('original', self::SEED, self::HANDS, $started);
     }
 
     /** @param array<string, int> $openingByPlayer @param list<Seat> $seats @param list<array{string,string,?int}> $commands */

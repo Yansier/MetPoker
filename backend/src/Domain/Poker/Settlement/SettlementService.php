@@ -23,7 +23,10 @@ final class SettlementService
     }
 
     /**
-     * @param array<string, PlayerState> $players
+     * Settles each hand's PlayerState roster once. Validation and calculation
+     * must finish for the whole roster before any player state is changed.
+     *
+     * @param array<int|string, PlayerState> $players
      * @param list<Card> $board
      */
     public function settle(
@@ -37,16 +40,29 @@ final class SettlementService
     ): SettlementResult {
         $contributions = [];
         $folded = [];
+        $seats = [];
         $openingTotal = 0;
         foreach ($players as $playerId => $player) {
-            $contributions[$playerId] = $player->netCommitted();
+            if ($player->isSettled() || $player->potAwarded !== 0) {
+                throw new InvariantViolation('Player state has already been settled or awarded chips.');
+            }
+            if ((string) $playerId !== $player->playerId || isset($seats[$player->seatNumber])) {
+                throw new InvariantViolation('Settlement requires matching player IDs and unique seats.');
+            }
+            $seats[$player->seatNumber] = true;
+            $net = $player->netCommitted();
+            if ($player->stack < 0 || $player->uncalledReturned < 0 || $net < 0
+                || $player->stack !== $player->openingStack - $net) {
+                throw new InvariantViolation('Player stack does not match net commitments before settlement.');
+            }
+            $contributions[$playerId] = $net;
             $folded[$playerId] = $player->folded;
             $openingTotal = ChipAmount::add($openingTotal, $player->openingStack);
         }
 
         $pots = $this->potBuilder->build($contributions, $folded);
         $awards = [];
-        $winnerIds = [];
+        $awardTotals = [];
 
         foreach ($pots as $pot) {
             [$potWinners, $ranks] = $this->winners($pot->eligiblePlayerIds, $players, $board, $endReason);
@@ -56,9 +72,8 @@ final class SettlementService
             $amounts = [];
             foreach ($orderedWinners as $index => $playerId) {
                 $amount = $base + ($index < $remainder ? 1 : 0);
-                $players[$playerId]->award($amount);
                 $amounts[$playerId] = $amount;
-                $winnerIds[$playerId] = true;
+                $awardTotals[$playerId] = ChipAmount::add($awardTotals[$playerId] ?? 0, $amount);
             }
             $rankData = [];
             foreach ($ranks as $playerId => $rank) {
@@ -76,9 +91,7 @@ final class SettlementService
         $revealed = [];
         foreach ($showdownOrder as $playerId) {
             $player = $players[$playerId];
-            $shouldReveal = !$player->folded && ($revealAllEligible || isset($winnerIds[$playerId]));
-            $player->revealed = $shouldReveal;
-            if ($shouldReveal) {
+            if ($revealAllEligible || isset($awardTotals[$playerId])) {
                 $revealed[$playerId] = array_map(static fn (Card $card): string => $card->code(), $player->holeCards());
             }
         }
@@ -87,28 +100,30 @@ final class SettlementService
         $uncalledReturns = [];
         $finalTotal = 0;
         foreach ($players as $playerId => $player) {
+            $award = $awardTotals[$playerId] ?? 0;
+            $finalStack = ChipAmount::add($player->stack, $award);
             $playerResults[$playerId] = new PlayerSettlement(
-                $playerId,
+                $player->playerId,
                 $player->seatNumber,
                 $player->openingStack,
                 $player->grossCommitted,
                 $player->uncalledReturned,
                 $player->netCommitted(),
-                $player->potAwarded,
-                $player->stack,
-                $player->netGameProfit(),
+                $award,
+                $finalStack,
+                $award - $contributions[$playerId],
                 $player->folded,
             );
             if ($player->uncalledReturned > 0) {
                 $uncalledReturns[$playerId] = $player->uncalledReturned;
             }
-            $finalTotal = ChipAmount::add($finalTotal, $player->stack);
+            $finalTotal = ChipAmount::add($finalTotal, $finalStack);
         }
         if ($openingTotal !== $finalTotal) {
             throw new InvariantViolation("Chip conservation failed: opened {$openingTotal}, finished {$finalTotal}.");
         }
 
-        return new SettlementResult(
+        $result = new SettlementResult(
             $handId,
             $endReason,
             array_map(static fn (Card $card): string => $card->code(), $board),
@@ -118,13 +133,17 @@ final class SettlementService
             $uncalledReturns,
             $showdownOrder,
         );
+        foreach ($players as $playerId => $player) {
+            $player->applySettlement($awardTotals[$playerId] ?? 0, isset($revealed[$playerId]));
+        }
+        return $result;
     }
 
     /**
      * @param list<string> $eligibleIds
-     * @param array<string, PlayerState> $players
+     * @param array<int|string, PlayerState> $players
      * @param list<Card> $board
-     * @return array{list<string>, array<string, HandRank>}
+     * @return array{list<string>, array<int|string, HandRank>}
      */
     private function winners(array $eligibleIds, array $players, array $board, EndReason $reason): array
     {
@@ -154,7 +173,11 @@ final class SettlementService
         return [$winners, $winningRanks];
     }
 
-    /** @param list<string> $winnerIds @param array<string, PlayerState> $players @return list<string> */
+    /**
+     * @param list<string> $winnerIds
+     * @param array<int|string, PlayerState> $players
+     * @return list<string>
+     */
     private function clockwiseWinners(array $winnerIds, array $players, int $buttonSeat): array
     {
         $idBySeat = [];
@@ -168,7 +191,7 @@ final class SettlementService
         return $ordered;
     }
 
-    /** @param array<string, PlayerState> $players @return list<string> */
+    /** @param array<int|string, PlayerState> $players @return list<string> */
     private function showdownOrder(array $players, int $buttonSeat, ?string $firstPlayerId): array
     {
         $idBySeat = [];

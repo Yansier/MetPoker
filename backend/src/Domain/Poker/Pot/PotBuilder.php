@@ -12,9 +12,10 @@ final class PotBuilder
     /**
      * Builds raw contribution layers, then merges adjacent layers that have the
      * same set of eligible players. Folded chips remain in every applicable layer.
+     * Unmatched commitments must already have been returned by the caller.
      *
-     * @param array<string, int> $netContributions
-     * @param array<string, bool> $foldedByPlayer
+     * @param array<int|string, int> $netContributions
+     * @param array<int|string, bool> $foldedByPlayer
      * @return list<SettlementPot>
      */
     public function build(array $netContributions, array $foldedByPlayer): array
@@ -40,14 +41,14 @@ final class PotBuilder
             $eligible = [];
             foreach ($netContributions as $playerId => $amount) {
                 if ($amount >= $upper) {
-                    $contributors[] = $playerId;
+                    $contributors[] = (string) $playerId;
                     if (!$foldedByPlayer[$playerId]) {
-                        $eligible[] = $playerId;
+                        $eligible[] = (string) $playerId;
                     }
                 }
             }
-            if ($contributors === []) {
-                throw new InvariantViolation('A contribution layer has no contributors.');
+            if (count($contributors) < 2) {
+                throw new InvariantViolation('A contribution layer has unreturned chips from a single contributor.');
             }
             if ($eligible === []) {
                 throw new InvariantViolation('A contribution layer has no eligible winner.');

@@ -6,6 +6,10 @@ Phase 1B 引擎位于 `backend/src/Domain/Poker`，是 PHP 8.2+ 的框架无关�
 
 生产洗牌通过 `Contracts/RandomSource` 注入，`Infrastructure/Random/SecureRandomSource` 使用 `random_int()`。固定牌堆和可重复伪随机源只存在于测试代码中，不是生产配置入口。
 
+调用方必须为生产环境的每一手新建安全洗牌结果。`PokerHand::start()` 要求完整且未消费的 52 张牌，并为该手复制牌堆。牌面是不可变值，两个牌堆各自推进游标。
+
+Player ID 是非空、无 ASCII 控制字符的 UTF-8 字符串。数字字符串和前导零按原值区分。PHP 键控数组照常按 ID 访问，身份值始终采用原始字符串。结算结果和事件编码为 JSON 时，按玩家 ID 索引的映射使用对象，包括空映射。
+
 ## 2. 模块职责
 
 | 模块 | 职责 |
@@ -82,6 +86,8 @@ sum(opening_stack) = sum(final_stack)
 
 无法匹配的轮内最高投入先返还，再按净贡献构造原始层。相邻且获胜资格集合相同的原始层合并为一个实际结算池，每个实际池只进行一次平分与奇数筹码分配。
 
+`PotBuilder` 只接受已退款的净贡献，每个非空原始层都必须至少有两名实际贡献者，并且至少有一名合格赢家。`SettlementService` 在校验整个账本并算好全部奖励后统一写入玩家状态。每组玩家状态只结算一次，失败时可在纠正输入后重试。调用方通过 `PokerHand::settlement()` 重复读取同一结果。
+
 ## 6. 测试与验收命令
 
 从 `backend` 目录运行：
@@ -97,7 +103,7 @@ composer test:simulation
 composer scenarios
 ```
 
-测试固定牌序只通过测试辅助类构造；生产应用不得接受客户端牌序或种子。完整测试数据和未验证项见 `docs/reviews/PHASE_1B_REPORT.md`。
+测试固定牌序只通过测试辅助类构造。生产应用不得接受客户端牌序或种子。最新测试数据和运行时兼容性状态见 [Phase 1B.1 修复与复审报告](reviews/PHASE_1B_1_REPORT.md)。
 
 ## 7. Phase 1B 稳定接口
 

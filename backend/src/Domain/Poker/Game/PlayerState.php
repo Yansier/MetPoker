@@ -6,6 +6,7 @@ namespace MetPoker\Domain\Poker\Game;
 
 use MetPoker\Domain\Poker\Card\Card;
 use MetPoker\Domain\Poker\Chip\ChipAmount;
+use MetPoker\Domain\Poker\Exception\InvariantViolation;
 
 final class PlayerState
 {
@@ -20,6 +21,7 @@ final class PlayerState
     public int $lastFacedBet = 0;
     public int $lastActionFullRaiseSize = 0;
     public bool $revealed = false;
+    private bool $settled = false;
 
     /** @var list<Card> */
     private array $holeCards = [];
@@ -69,11 +71,25 @@ final class PlayerState
         $this->allIn = $this->stack === 0;
     }
 
-    public function award(int $amount): void
+    public function isSettled(): bool
     {
-        $this->stack = ChipAmount::add($this->stack, $amount);
-        $this->potAwarded = ChipAmount::add($this->potAwarded, $amount);
-        $this->allIn = false;
+        return $this->settled;
+    }
+
+    /** Applies the validated award for this hand once, including a zero award. */
+    public function applySettlement(int $amount, bool $revealed): void
+    {
+        if ($this->settled) {
+            throw new InvariantViolation('Player state has already been settled.');
+        }
+        $finalStack = ChipAmount::add($this->stack, ChipAmount::assert($amount, 'award'));
+        $this->stack = $finalStack;
+        $this->potAwarded = $amount;
+        $this->revealed = $revealed;
+        if ($amount > 0) {
+            $this->allIn = false;
+        }
+        $this->settled = true;
     }
 
     public function netCommitted(): int

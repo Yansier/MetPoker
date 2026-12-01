@@ -10,6 +10,13 @@ use MetPoker\Domain\Poker\Game\PokerHand;
 final class HandInspector
 {
     /** @return list<string> */
+    public static function remainingCodes(PokerHand $hand): array
+    {
+        $property = new \ReflectionProperty($hand, 'deck');
+        return $property->getValue($hand)->remainingCodes();
+    }
+
+    /** @return list<string> */
     public static function burnedCodes(PokerHand $hand): array
     {
         $property = new \ReflectionProperty($hand, 'burned');

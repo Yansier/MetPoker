@@ -13,8 +13,8 @@ final class Seat
         public readonly int $seatNumber,
         public readonly int $stack,
     ) {
-        if ($playerId === '') {
-            throw new \InvalidArgumentException('Player ID cannot be empty.');
+        if ($playerId === '' || preg_match('//u', $playerId) !== 1 || preg_match('/[\x00-\x1F\x7F]/', $playerId) === 1) {
+            throw new \InvalidArgumentException('Player ID must be a nonempty UTF-8 string without ASCII control characters.');
         }
         if ($seatNumber < 0) {
             throw new \InvalidArgumentException('Seat number cannot be negative.');

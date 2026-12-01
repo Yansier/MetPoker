@@ -6,14 +6,14 @@ namespace MetPoker\Domain\Poker\Settlement;
 
 use MetPoker\Domain\Poker\Game\EndReason;
 
-final class SettlementResult
+final class SettlementResult implements \JsonSerializable
 {
     /**
      * @param list<string> $board
      * @param list<PotAward> $potAwards
-     * @param array<string, PlayerSettlement> $players
-     * @param array<string, list<string>> $revealedHoleCards
-     * @param array<string, int> $uncalledReturns
+     * @param array<int|string, PlayerSettlement> $players
+     * @param array<int|string, list<string>> $revealedHoleCards
+     * @param array<int|string, int> $uncalledReturns
      * @param list<string> $showdownOrder
      */
     public function __construct(
@@ -26,5 +26,16 @@ final class SettlementResult
         public readonly array $uncalledReturns,
         public readonly array $showdownOrder,
     ) {
+    }
+
+    /** @return array<string, mixed> */
+    public function jsonSerialize(): array
+    {
+        return [
+            ...get_object_vars($this),
+            'players' => (object) $this->players,
+            'revealedHoleCards' => (object) $this->revealedHoleCards,
+            'uncalledReturns' => (object) $this->uncalledReturns,
+        ];
     }
 }
