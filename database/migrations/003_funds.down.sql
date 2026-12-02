@@ -1,0 +1,17 @@
+DROP TABLE recovery_runs;
+DROP TABLE hand_type_stats;
+DROP TABLE player_stats;
+DROP TABLE hand_settlements;
+DROP TABLE private_hole_cards_encrypted;
+DROP TABLE public_revealed_cards;
+DROP TABLE pot_awards;
+DROP TABLE pots;
+DROP TABLE hand_participants;
+DROP TABLE hand_checkpoints;
+DROP TABLE hands;
+DROP TABLE ledger_entries;
+DROP TABLE ledger_transactions;
+DROP TABLE bot_rebuy_decisions;
+DROP TRIGGER rooms_with_escrow_type_immutable;
+DROP TABLE table_escrows;
+DROP TABLE wallets;

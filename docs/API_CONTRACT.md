@@ -1,4 +1,4 @@
-# HTTP API 契约草案
+# HTTP API 契约
 
 ## 1. 通用约定
 
@@ -7,6 +7,8 @@
 修改请求必须带 `X-Request-ID`；去重唯一键为 `(principal_id, request_id)`，资金结算等业务键另行保证全局唯一。影响活跃房间/座位/桌栈的 HTTP 写请求必须转入权威房间命令邮箱，不得直接改表。金额为不超过 `1_000_000_000_000` 的安全整数。
 
 浏览器认证使用 `Secure; HttpOnly; SameSite=Lax` 会话 Cookie；所有非 GET 请求要求 CSRF 双提交令牌/自定义头并校验 Origin。登录、邀请和管理接口限速。WebSocket 通过短时一次性票据连接，不在 URL 长期携带会话令牌。
+
+Phase 2A 要求修改请求使用 `X-CSRF-Token`、精确匹配允许的 Origin，并提交 `X-Request-ID`。POST/PATCH 使用 `application/json` 对象，请求体上限 16 KiB。分页默认 25、最多 100，offset 上限为 100,000。去重绑定当前授权主体，有效 24 小时，复用结果前须重新检查权限。请求指纹用专用密钥 HMAC，涵盖方法、资源和归一化字段。秘密签发重试返回 `{"operation_status":"completed"}`，且不重复设置 Cookie。丢失首次秘密响应时，可撤销邀请或重新签发重置。丢失登录或游客响应可重新获取预认证凭证后以新请求 ID 签发。撤销的旧 Cookie 不能用于重放。
 
 ## 2. 权限符号
 
@@ -21,18 +23,27 @@
 
 | 方法与路径 | 权限 | 请求/结果要点 |
 |---|---|---|
-| `POST /auth/login` | 公开 | username/password；轮换会话，返回自身账号投影与 CSRF token |
+| `GET /auth/csrf` | 匿名/P/G | 建立短期预认证主体并返回主体绑定 CSRF token。已认证主体可获得自己的令牌 |
+| `POST /auth/login` | 预认证 | username/password，轮换会话，返回自身账号投影与 CSRF token |
 | `POST /auth/logout` | U/P | 撤销当前受限或完整会话 |
-| `POST /auth/change-password` | U/P | 正常态用 current_password；重置态用一次性 reset credential；成功后轮换为完整会话并使凭证失效 |
+| `POST /auth/reset-session` | 预认证 | 用 reset_credential 一次性兑换 U 会话，期限不超过原凭证 |
+| `POST /auth/change-password` | U/P | P 提交 current_password/new_password。U 仅提交 new_password，使用已兑换授权。校验失败可在有效期内重试，成功后撤销旧授权并轮换完整会话 |
+| `POST /auth/reauthenticate` | P | 提交 `password`，轮换会话并记录近期重新认证 |
 | `GET /auth/me` | U/P | 最小账号状态、must_change_password；U 不返回游戏/钱包入口数据 |
-| `GET /auth/sessions` | Self | 自己的活跃会话安全元数据 |
-| `DELETE /auth/sessions/{id}` | Self | 撤销指定自己的会话 |
-| `POST /guest-sessions` | 公开且开关启用 | display_name；创建短时游客会话，不创建 Account/Wallet |
-| `POST /registrations` | 公开注册开启或有效邀请码 | 邀请码默认 7 天/一次；消费与 Account + Human Player + 初始钱包同事务，并发只成功一次 |
+| `GET /auth/sessions` | P/Self | 自己的活跃完整会话安全元数据 |
+| `DELETE /auth/sessions/{id}` | P/Self | 撤销指定自己的会话 |
+| `POST /guest-sessions` | 预认证且开关启用 | display_name，创建短时游客会话与临时 Guest Player |
+| `POST /registrations` | 预认证及注册开关/有效邀请 | `username`、`display_name`、`password`、可选 `invitation_code`。邀请 7 天/一次，消费与 Account、Human Player 和初始钱包同事务 |
 
-登录失败统一 `AUTH_INVALID_CREDENTIALS`。管理员重置生成安全随机、仅存摘要、默认 15 分钟有效且一次性的 reset credential，撤销目标全部旧会话/未使用 WS ticket，并终止已认证 WS 连接的后续权限。账号禁用采取同样撤销/断连；当前手按掉线规则安全收尾，不因此作废或没收全押资格。U 状态不能进入游戏、获取 WS ticket、访问钱包或管理接口。
+登录失败统一 `AUTH_INVALID_CREDENTIALS`。重置或禁用递增授权代际并撤销旧 HTTP 会话。重复重置撤销旧凭证和旧 U 授权。凭证兑换和成功改密分别只能提交一次。U 仅可查自身认证状态、改密和登出。WS 断连与当前手安全收尾由 Phase 2B 接入。
+
+P 会话绝对有效 7 天、空闲有效 24 小时；预认证有效 1 小时，游客有效 24 小时，重置凭证有效 15 分钟。P 登录的密码校验开启 15 分钟近期认证窗口。从 U 升级的 P 需要单独重新认证才能调用管理接口。
+
+持久限速默认每分钟 CSRF 初始化 60 次/IP，登录 30 次/IP 和 8 次/用户名，重置兑换和游客创建各 12 次/IP，重新认证和改密各 12 次/账号。注册 12 次/IP/小时。管理查询及修改共享 120 次/账号/分钟和 300 次/IP/分钟。
 
 ## 4. 房间与牌桌接口
+
+本节为 Phase 2B 接入契约。Phase 2A 不注册房间、筹码或 WS 票据操作。
 
 | 方法与路径 | 权限 | 说明 |
 |---|---|---|
@@ -58,7 +69,7 @@
 |---|---|---|
 | `GET /players/me` | P | 自己的资料、钱包/托管合计和正式统计 |
 | `PATCH /players/me` | P | 仅可改展示昵称等白名单字段并审计；登录用户名和 Player ID 不可改 |
-| `GET /players/{id}/public-profile` | P | 仅公开展示字段/统计；机器人公开 difficulty，不返回 personality/策略参数 |
+| `GET /players/{id}/public-profile` | P | 公开展示资料和游戏统计白名单，牌型来自实际亮牌。机器人公开 difficulty；管理增减与内部版本仅在授权的正式统计视图可见 |
 | `GET /wallet/me/transactions` | P | 自己的正式资金流水；不混入练习筹码 |
 | `GET /hands` | P | 自己参与的正式手历史，cursor 分页 |
 | `GET /hands/{id}` | 注册真人参与者；A 仍按参与关系 | 公共事件、实际公开牌，以及请求者本人加密保存的私牌；A 未参与时无他人私牌 |
@@ -67,25 +78,27 @@
 
 ## 6. 管理接口
 
-全部要求 A、近期重新认证、CSRF、限速和审计；前端 `/admin` 路由不构成授权。
+全部要求 A 和 15 分钟内重新认证。修改额外要求 CSRF、限速和审计。前端路由不构成授权。
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET/POST /admin/accounts` | 查询/创建账号；创建响应不返回可复用明文密码 |
+| `GET/POST /admin/accounts` | 查询/创建账号，创建接受 `username`、`display_name`、`role`，首次响应包含一次性 `reset_credential` |
 | `PATCH /admin/accounts/{id}/status` | 禁用/解禁，要求理由；禁用撤销会话 |
 | `POST /admin/accounts/{id}/password-reset` | 生成一次性重置流程，撤销全部旧会话，置 must_change_password |
-| `GET/POST/PATCH /admin/bots...` | 创建及配置 Bot；性格/难度可管理，修改手末生效；普通接口只公开难度，不公开性格/参数 |
+| `GET/POST /admin/invitations` | 查询安全元数据或签发单次邀请，原始码只在首次签发返回 |
+| `DELETE /admin/invitations/{id}` | 撤销指定邀请 |
+| `GET/POST /admin/bots`, `PATCH /admin/bots/{id}` | 查看/创建/配置 Bot。PATCH 提交 `expected_version`。有活跃手时配置版本待生效，由 Phase 2B 在手末调度 |
 | `POST /admin/wallet-adjustments` | player_id、amount（正/负）、reason；只改钱包、不可改 escrow |
 | `GET /admin/ledger-transactions` | 按 player/type/time 查询正式流水 |
 | `GET /admin/player-stats` | 真人/机器人正式统计 |
-| `GET /admin/rooms` | 活跃房和在线成员；不返回私牌/牌堆 |
-| `POST /admin/rooms/{id}/close` | 异常关闭编排，不能直接改池或结算赢家 |
-| `GET/PATCH /admin/settings` | 白名单基础设置，敏感密钥不经此接口 |
+| `GET /admin/rooms` | Phase 2B 接入活跃房和在线成员只读投影 |
+| `POST /admin/rooms/{id}/close` | Phase 2B 接入异常关闭编排 |
+| `GET/PATCH /admin/settings` | 白名单为 `registration_open`、`guests_enabled`、`initial_chips` |
 | `GET /admin/audit-logs` | 只读管理员审计 |
 
 ## 7. 关键请求示例
 
-普通房买入：
+Phase 2B 普通房买入示例：
 
 ```json
 POST /api/v1/rooms/r_123/buy-ins

@@ -99,4 +99,4 @@ Met 复审编号 P2-01，审查基准 `3d26427af5ddf0f1445b4ba183e076fb81fd3c7e`
 
 实际运行环境为 Windows 11 x64、Intel Core i5-11300H、PHP 8.5.13、Composer 2.11.2 与 PHPUnit 11.5.58。项目最低目标仍为 PHP 8.2，真实 PHP 8.2 运行验收在部署前完成。单个决策基准尚未覆盖 Phase 2B 实际事件循环和并发房间，届时需要复测。
 
-Phase 1C.1 已完成，等待 Met 最终复审。后续阶段由项目所有者授权。
+Phase 1C.1 已通过 Met 最终复审，P2-01 已关闭。项目所有者已授权进入 Phase 2A。

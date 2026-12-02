@@ -4,7 +4,13 @@
   "type": "project",
   "license": "proprietary",
   "require": {
-    "php": "^8.2"
+    "php": "^8.2",
+    "ext-mbstring": "*",
+    "ext-openssl": "*",
+    "ext-pdo": "*",
+    "ext-pdo_sqlite": "*",
+    "ext-sodium": "*",
+    "ext-sqlite3": "*"
   },
   "require-dev": {
     "phpunit/phpunit": "^11.5"
@@ -28,8 +34,11 @@
   },
   "scripts": {
     "test": "php vendor/bin/phpunit",
-    "test:unit": "php vendor/bin/phpunit --exclude-group simulation",
+    "test:unit": "php vendor/bin/phpunit tests/Unit",
     "test:simulation": "php vendor/bin/phpunit --group simulation",
+    "test:phase2a": "php vendor/bin/phpunit tests/Integration",
+    "test:http": "php vendor/bin/phpunit --filter Http",
+    "test:recovery": "php vendor/bin/phpunit --filter PhaseTwoStorageTest",
     "scenarios": "php tests/run-scenarios.php",
     "bots:simulate": "php tests/run-bot-simulation.php"
   }

@@ -1,0 +1,10 @@
+DROP TABLE rate_limits;
+DROP TABLE invitations;
+DROP TABLE sessions;
+DROP TABLE reset_authorizations;
+DROP TABLE reset_credentials;
+DROP TABLE guest_players;
+DROP TABLE guest_sessions;
+DROP TABLE preauth_sessions;
+DROP TABLE players;
+DROP TABLE accounts;

@@ -4,7 +4,7 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ## 当前状态
 
-**Phase 1C.1** 已完成确定河牌结果的跟弃边界修复，等待 Met 最终复审。仓库提供纯 PHP 扑克规则引擎、六类性格与三档难度的机器人策略及离线模拟工具。进入 Phase 2A 需项目所有者明确指令。
+Met 已通过 **Phase 1C.1** 最终复审。**Phase 2A** 已交付账号、认证、SQLite 迁移、永久筹码账目、正式手牌历史、管理 API 和备份恢复工具，等待 Met 远程审查。实时房间、WS、计时器和 Vue 页面属于后续阶段。
 
 ## 技术栈
 
@@ -20,12 +20,16 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ```text
 backend/                 Composer 项目
+  bin/metpoker.php       迁移、管理员、机器人、账目和备份 CLI
+  public/index.php       PHP HTTP 入口
   src/Domain/Poker/      框架无关的德州扑克核心引擎
   src/Domain/Bot/        基础策略、评估、配置及再买入计划
   src/Application/Bot/   受限投影及动作提交前校验
-  src/Infrastructure/    生产安全随机源适配器
-  tests/                 PHPUnit 单元、回归、固定牌序与随机模拟
-database/migrations/     后续版本化迁移（Phase 1A 不创建数据库）
+  src/Application/       认证、资金、历史、审计和配置用例
+  src/Infrastructure/    SQLite、安全随机、时钟和备份适配器
+  tests/                 PHPUnit 单元、模拟及 SQLite/HTTP 集成
+database/migrations/     版本化 SQLite 迁移
+var/                     本地运行数据，Git 忽略，于 Web 根目录之外
 frontend/src/            Vue 前端的预留目录
 docs/                    产品、架构、协议、安全与验收契约
 ```
@@ -49,6 +53,8 @@ docs/                    产品、架构、协议、安全与验收契约
 - [Phase 1B.1 修复与复审报告](docs/reviews/PHASE_1B_1_REPORT.md)
 - [Phase 1C 实现与验收报告](docs/reviews/PHASE_1C_REPORT.md)
 - [Phase 1C.1 河牌跟弃边界复审报告](docs/reviews/PHASE_1C_1_REPORT.md)
+- [Phase 2A 实现与验收报告](docs/reviews/PHASE_2A_REPORT.md)
+- [Phase 2A 实现与验收报告](docs/reviews/PHASE_2A_REPORT.md)
 
 ## 开发原则
 
@@ -58,21 +64,24 @@ docs/                    产品、架构、协议、安全与验收契约
 4. 管理员无牌局内特权，不得查看未公开牌、操纵发牌、底池或机器人行动。
 5. 每一阶段达到验收条件并经确认后，才进入下一阶段。
 
-## 核心引擎测试
+## 本地开发与测试
 
-在 `backend` 目录安装锁定依赖并运行：
+在 `backend` 目录使用 64 位 PHP 8.2 及以上版本。Phase 2A 需要 PDO SQLite、SQLite3、mbstring、OpenSSL 和 Sodium。安装锁定依赖后可以分别执行以下测试。
 
 ```text
 composer install
 composer test
 composer test:unit
 composer test:simulation
+composer test:phase2a
+composer test:http
+composer test:recovery
 composer scenarios
 composer bots:simulate
 ```
 
 `test:simulation` 使用固定种子运行 10,000 手原始回归和 5,000 手强化边界牌局，在活跃行动轮次注入非法命令。`scenarios` 输出三组可重复的验收牌局。Composer 的 `platform.php` 固定为 8.2.0。详细接口与边界见 [核心引擎说明](docs/ENGINE.md)。
 
-Phase 1A.1 固定的短码全押、无人可回应加注、烧牌/发牌、私有牌边界和账目口径已在 Phase 1B 的 Domain 测试中落实；账号、协议、数据库与恢复案例仍属于后续阶段。审查修复矩阵见 [Phase 1A.1 审查记录](docs/reviews/PHASE_1A_1_REVIEW.md)。
+在本地创建独立 SQLite 库、开通首管理员和启动仅绑定 loopback 的 HTTP 测试服务时，使用 [开发与部署规划](docs/DEPLOYMENT.md)。HTTP 入口只注册本阶段的身份、历史、资金读取和后台用例。托管与结算由应用服务承接，离线集成测试使用真实引擎结果。
 
 本仓库暂不附带开源许可证；许可证选择由项目所有者后续确认。

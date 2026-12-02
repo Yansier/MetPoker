@@ -1,0 +1,351 @@
+<?php
+
+declare(strict_types=1);
+
+namespace MetPoker\Tests\Integration;
+
+use MetPoker\Application\Persistence\Clock;
+use MetPoker\Application\Persistence\RequestDedup;
+use MetPoker\Http\Api;
+use MetPoker\Http\Endpoints;
+use MetPoker\Http\Request;
+use MetPoker\Http\Response;
+use MetPoker\Infrastructure\Persistence\SqliteStore;
+use MetPoker\Infrastructure\PhaseTwo\Services;
+use PHPUnit\Framework\TestCase;
+
+final class HttpApiTest extends TestCase
+{
+    private const ORIGIN = 'https://poker.test';
+    private Services $services;
+    private Api $api;
+    private string $path;
+    private Clock $clock;
+    private int $requestSequence = 0;
+
+    protected function setUp(): void
+    {
+        $store = SqliteStore::temporary(sys_get_temp_dir());
+        $this->path = $store->path;
+        $this->clock = new class implements Clock {
+            public int $time = 1_850_000_000;
+            public function now(): int
+            {
+                return $this->time;
+            }
+        };
+        $this->services = new Services($store, random_bytes(32), $this->clock);
+        $this->services->migrations->migrate();
+        $this->api = $this->newApi(self::ORIGIN);
+    }
+
+    protected function tearDown(): void
+    {
+        unset($this->api, $this->services);
+        if (isset($this->path)) {
+            foreach ([$this->path, $this->path . '-wal', $this->path . '-shm', $this->path . '-journal'] as $file) {
+                if (is_file($file)) {
+                    unlink($file);
+                }
+            }
+        }
+    }
+
+    public function testTransportCsrfBodyWhitelistGuestAndRoomBoundaries(): void
+    {
+        $blocked = $this->api->handle(new Request('GET', '/api/v1/auth/csrf', ['x-forwarded-proto' => 'https'],
+            remoteAddress: '127.0.0.1', loopbackServer: true));
+        self::assertSame('HTTPS_REQUIRED', $blocked->payload['error']['code']);
+        $testApi = $this->newApi('http://127.0.0.1:8089', true);
+        $nonLoopback = $testApi->handle(new Request('GET', '/api/v1/auth/csrf', remoteAddress: '192.0.2.1', loopbackServer: true));
+        self::assertSame(400, $nonLoopback->status);
+        $nativeLoopback = $testApi->handle(new Request('GET', '/api/v1/auth/csrf', remoteAddress: '127.0.0.1', loopbackServer: true));
+        self::assertSame(200, $nativeLoopback->status);
+        self::assertFalse(str_contains(implode(';', $nativeLoopback->cookies), 'Secure'));
+
+        $jar = [];
+        $wrongOrigin = $this->request($jar, 'POST', '/guest-sessions', ['display_name' => 'Guest'], origin: 'https://other.test');
+        self::assertSame('ORIGIN_NOT_ALLOWED', $wrongOrigin->payload['error']['code']);
+        $withoutBootstrap = $this->request($jar, 'POST', '/guest-sessions', ['display_name' => 'Guest']);
+        self::assertSame('CSRF_INVALID', $withoutBootstrap->payload['error']['code']);
+        $bootstrap = $this->request($jar, 'GET', '/auth/csrf');
+        self::assertSame(200, $bootstrap->status);
+        self::assertStringContainsString('HttpOnly; Secure', $bootstrap->cookies[0]);
+        self::assertStringContainsString('SameSite=Lax; Secure', $bootstrap->cookies[1]);
+        $mismatched = $this->request($jar, 'POST', '/guest-sessions', ['display_name' => 'Guest'], csrf: str_repeat('b', 64));
+        self::assertSame('CSRF_INVALID', $mismatched->payload['error']['code']);
+        self::assertSame(415, $this->request($jar, 'POST', '/guest-sessions', contentType: 'text/plain')->status);
+        self::assertSame(413, $this->request($jar, 'POST', '/guest-sessions', raw: str_repeat('x', 16_385))->status);
+        self::assertSame(400, $this->request($jar, 'POST', '/guest-sessions', raw: '["Guest"]')->status);
+        self::assertSame(400, $this->request($jar, 'POST', '/guest-sessions', ['display_name' => 'Guest', 'role' => 'admin'])->status);
+        self::assertSame(400, $this->request($jar, 'POST', '/guest-sessions', ['display_name' => 'Guest'], id: 'bad id')->status);
+        self::assertSame(201, $this->request($jar, 'POST', '/guest-sessions', ['display_name' => 'Guest'])->status);
+        self::assertSame(403, $this->request($jar, 'GET', '/wallet/me/transactions')->status);
+        self::assertSame(403, $this->request($jar, 'GET', '/hands')->status);
+        self::assertSame(403, $this->request($jar, 'GET', '/admin/accounts')->status);
+        self::assertSame(404, $this->request($jar, 'POST', '/rooms/synthetic/buy-ins', ['amount' => 10])->status);
+        self::assertSame(0, $this->services->store->one('SELECT count(*) AS count FROM wallets')['count']);
+    }
+
+    public function testAdminAdjustmentReplayRechecksFreshAuthorityAndStrictMoneyType(): void
+    {
+        [$admin, $password, $account] = $this->admin();
+        $body = ['player_id' => $account['player_id'], 'amount' => 5000, 'reason' => 'Synthetic adjustment'];
+        $first = $this->request($admin, 'POST', '/admin/wallet-adjustments', $body, id: 'adjust-once');
+        self::assertSame(201, $first->status);
+        self::assertSame(105000, $first->payload['data']['balance']);
+        $replayed = $this->request($admin, 'POST', '/admin/wallet-adjustments', array_reverse($body, true), id: 'adjust-once');
+        self::assertSame($this->data($first), $this->data($replayed));
+        $changed = $this->request($admin, 'POST', '/admin/wallet-adjustments', [...$body, 'amount' => 100], id: 'adjust-once');
+        self::assertSame(409, $changed->status);
+        self::assertSame('IDEMPOTENCY_KEY_REUSED', $changed->payload['error']['code']);
+        foreach (['5000', 5000.0, true, 1_000_000_000_001] as $invalid) {
+            self::assertSame(400, $this->request($admin, 'POST', '/admin/wallet-adjustments', [...$body, 'amount' => $invalid])->status);
+        }
+        $this->clock->time += 901;
+        $this->assertCode('REAUTHENTICATION_REQUIRED', $this->request($admin, 'POST', '/admin/wallet-adjustments', $body, id: 'adjust-once'));
+        $beforeReauth = $admin;
+        self::assertSame(200, $this->request($admin, 'POST', '/auth/reauthenticate', ['password' => $password])->status);
+        self::assertSame(401, $this->request($beforeReauth, 'GET', '/auth/me')->status);
+        self::assertSame($this->data($first), $this->data($this->request($admin, 'POST', '/admin/wallet-adjustments', $body, id: 'adjust-once')));
+        self::assertSame(105000, $this->services->funds->wallet($account['player_id'])['balance']);
+        $public = $this->data($this->request($admin, 'GET', '/players/' . $account['player_id'] . '/public-profile'));
+        self::assertArrayNotHasKey('admin_grants', $public['statistics']);
+        self::assertArrayNotHasKey('admin_deductions', $public['statistics']);
+        self::assertArrayNotHasKey('version', $public['statistics']);
+        self::assertSame(400, $this->request($admin, 'GET', '/admin/ledger-transactions?limit=101')->status);
+        self::assertSame(400, $this->request($admin, 'GET', '/admin/ledger-transactions?limit=1&limit=2')->status);
+        self::assertSame(200, $this->request($admin, 'GET', '/admin/ledger-transactions?limit=2&type=ADMIN_ADJUSTMENT')->status);
+        self::assertSame(200, $this->request($admin, 'GET', '/admin/audit-logs')->status);
+    }
+
+    public function testSecretRetriesScopeResetAndNoPlainSecretsInDurableResults(): void
+    {
+        [$admin] = $this->admin();
+        $alice = [];
+        $this->request($alice, 'GET', '/auth/csrf');
+        $password = self::password();
+        $registration = ['username' => 'sample_alice', 'display_name' => 'Alice', 'password' => $password];
+        $this->assertCode('REGISTRATION_CLOSED', $this->request($alice, 'POST', '/registrations', $registration));
+
+        $issued = $this->request($admin, 'POST', '/admin/invitations', id: 'invite-once');
+        self::assertSame(201, $issued->status);
+        $invite = $issued->payload['data']['invitation_code'];
+        $replay = $this->request($admin, 'POST', '/admin/invitations', id: 'invite-once');
+        self::assertSame(['operation_status' => 'completed'], $this->data($replay));
+        self::assertSame([], $replay->cookies);
+        $inviteList = $this->request($admin, 'GET', '/admin/invitations');
+        self::assertSame(200, $inviteList->status);
+        self::assertSame(1, count($inviteList->payload['data']['items']));
+        self::assertFalse(isset($inviteList->payload['data']['items'][0]['invitation_code']));
+
+        $signup = $this->request($alice, 'POST', '/registrations', [...$registration, 'invitation_code' => $invite], id: 'same-signup');
+        self::assertSame(201, $signup->status);
+        $accountId = $signup->payload['data']['account_id'];
+        $playerId = $signup->payload['data']['player_id'];
+        self::assertSame($this->data($signup), $this->data(
+            $this->request($alice, 'POST', '/registrations', [...$registration, 'invitation_code' => $invite], id: 'same-signup'),
+        ));
+        $other = [];
+        $this->request($other, 'GET', '/auth/csrf');
+        $this->assertCode('INVALID_INVITATION', $this->request($other, 'POST', '/registrations',
+            [...$registration, 'username' => 'sample_other', 'invitation_code' => $invite], id: 'same-signup'));
+        $login = $this->request($alice, 'POST', '/auth/login', ['username' => 'sample_alice', 'password' => $password], id: 'login-once');
+        self::assertSame(200, $login->status);
+        self::assertSame(['operation_status' => 'completed'], $this->data(
+            $this->request($alice, 'POST', '/auth/login', ['username' => 'SAMPLE_ALICE', 'password' => $password], id: 'login-once'),
+        ));
+        $originalSession = $alice[Endpoints::SESSION];
+        $this->assertCode('FORBIDDEN', $this->request($alice, 'POST', '/admin/invitations', id: 'invite-once'));
+        self::assertSame(400, $this->request($alice, 'PATCH', '/players/me', ['display_name' => 'Changed', 'username' => 'fake'])->status);
+        self::assertSame('Alicia', $this->request($alice, 'PATCH', '/players/me', ['display_name' => ' Alicia '])->payload['data']['display_name']);
+        self::assertSame(404, $this->request($alice, 'GET', '/hands/unrelated-hand')->status);
+        $sessionId = $this->request($alice, 'GET', '/auth/sessions')->payload['data'][0]['id'];
+        self::assertSame(404, $this->request($admin, 'DELETE', '/auth/sessions/' . $sessionId)->status);
+
+        $resetPath = '/admin/accounts/' . $accountId . '/password-reset';
+        $reset = $this->request($admin, 'POST', $resetPath, ['reason' => 'Synthetic reset'], id: 'reset-once');
+        self::assertSame(200, $reset->status);
+        $credential = $reset->payload['data']['reset_credential'];
+        self::assertSame(['operation_status' => 'completed'], $this->data(
+            $this->request($admin, 'POST', $resetPath, ['reason' => 'Synthetic reset'], id: 'reset-once'),
+        ));
+        self::assertSame(401, $this->request($alice, 'GET', '/auth/me')->status);
+        $lostResponse = $alice;
+        $exchange = $this->request($alice, 'POST', '/auth/reset-session', ['reset_credential' => $credential], id: 'exchange-reset');
+        self::assertSame(200, $exchange->status);
+        $restrictedSession = $alice[Endpoints::SESSION];
+        self::assertSame(['operation_status' => 'completed'], $this->data($this->request(
+            $lostResponse, 'POST', '/auth/reset-session', ['reset_credential' => $credential], id: 'exchange-reset',
+        )));
+        self::assertTrue($this->request($alice, 'GET', '/auth/me')->payload['data']['must_change_password']);
+        foreach (['/auth/csrf', '/auth/sessions', '/players/me', '/wallet/me/transactions', '/hands', '/admin/accounts'] as $path) {
+            $this->assertCode('PASSWORD_CHANGE_REQUIRED', $this->request($alice, 'GET', $path));
+        }
+        self::assertGreaterThanOrEqual(400, $this->request($alice, 'POST', '/auth/change-password', ['new_password' => 'short'])->status);
+        self::assertTrue($this->request($alice, 'GET', '/auth/me')->payload['data']['must_change_password']);
+        $newPassword = self::password();
+        $changed = $this->request($alice, 'POST', '/auth/change-password', ['new_password' => $newPassword], id: 'change-once');
+        self::assertSame(200, $changed->status);
+        self::assertFalse($this->request($alice, 'GET', '/auth/me')->payload['data']['must_change_password']);
+        self::assertSame($playerId, $this->request($alice, 'GET', '/players/me')->payload['data']['player_id']);
+        $stale = [...$alice, Endpoints::SESSION => $restrictedSession];
+        self::assertSame(401, $this->request($stale, 'GET', '/auth/me')->status);
+        self::assertSame(200, $this->request($alice, 'POST', '/auth/logout')->status);
+        self::assertSame(401, $this->request($alice, 'GET', '/auth/me')->status);
+
+        $persisted = json_encode([
+            $this->services->store->all('SELECT * FROM request_dedup'),
+            $this->services->store->all('SELECT * FROM accounts'),
+            $this->services->store->all('SELECT * FROM sessions'),
+            $this->services->store->all('SELECT * FROM reset_credentials'),
+            $this->services->store->all('SELECT * FROM invitations'),
+            $this->services->audit->list(),
+        ], JSON_THROW_ON_ERROR);
+        foreach ([$invite, $password, $newPassword, $credential, $originalSession, $restrictedSession] as $secret) {
+            self::assertFalse(str_contains($persisted, $secret), 'A raw secret was persisted.');
+        }
+    }
+
+    public function testRateLimitPersistsFailedAuthenticationAttempts(): void
+    {
+        $jar = [];
+        $this->request($jar, 'GET', '/auth/csrf');
+        for ($i = 0; $i < 8; ++$i) {
+            $this->assertCode('AUTH_INVALID_CREDENTIALS', $this->request($jar, 'POST', '/auth/login',
+                ['username' => 'sample_rate', 'password' => self::password()]));
+        }
+        $blocked = $this->request($jar, 'POST', '/auth/login', ['username' => 'sample_rate', 'password' => self::password()]);
+        $this->assertCode('RATE_LIMITED', $blocked);
+        self::assertSame(429, $blocked->status);
+        self::assertGreaterThan(0, (int) $blocked->headers['Retry-After']);
+    }
+
+    public function testAdminBindingsSettingsActivationAndPublicBotProjection(): void
+    {
+        [$admin] = $this->admin();
+        $settings = $this->request($admin, 'GET', '/admin/settings');
+        self::assertSame(100000, $settings->payload['data']['initial_chips']['value']);
+        self::assertSame(400, $this->request($admin, 'PATCH', '/admin/settings', ['initial_chips' => '120000'])->status);
+        $updated = $this->request($admin, 'PATCH', '/admin/settings', ['initial_chips' => 120000, 'guests_enabled' => false]);
+        self::assertSame(120000, $updated->payload['data']['initial_chips']['value']);
+        self::assertSame(false, $updated->payload['data']['guests_enabled']['value']);
+        $browser = [];
+        $this->request($browser, 'GET', '/auth/csrf');
+        $this->assertCode('GUESTS_DISABLED', $this->request($browser, 'POST', '/guest-sessions', ['display_name' => 'Guest']));
+        $params = [
+            'entry_threshold' => .45, 'call_threshold' => .46, 'aggression' => .57,
+            'raise_tendency' => .58, 'fold_pressure' => .34, 'value_bet' => .63,
+            'bluff' => 0, 'semi_bluff' => .23, 'pot_fraction' => .55,
+        ];
+        $botData = ['display_name' => 'Synthetic Bot', 'personality' => 'balanced',
+            'difficulty' => 'normal', 'avatar' => 'B', 'enabled' => true, 'parameters' => $params];
+        $bot = $this->request($admin, 'POST', '/admin/bots', $botData, id: 'create-bot');
+        self::assertSame(201, $bot->status, $bot->payload['error']['code'] ?? '');
+        $botId = $bot->payload['data']['player_id'];
+        $sameInput = $this->request($admin, 'POST', '/admin/bots',
+            [...$botData, 'parameters' => [...$params, 'bluff' => 0.0]], id: 'create-bot');
+        self::assertSame(201, $sameInput->status);
+        self::assertSame($botId, $this->data($sameInput)['player_id']);
+        self::assertSame(120000, $this->services->funds->wallet($botId)['balance']);
+        $modified = $this->request($admin, 'PATCH', '/admin/bots/' . $botId, ['expected_version' => 1, 'difficulty' => 'hard']);
+        self::assertSame(2, $modified->payload['data']['version']);
+        $this->assertCode('VERSION_CONFLICT', $this->request($admin, 'PATCH', '/admin/bots/' . $botId,
+            ['expected_version' => 1, 'difficulty' => 'easy']));
+        $bots = $this->request($admin, 'GET', '/admin/bots');
+        self::assertSame('balanced', $bots->payload['data'][0]['profile']['personality']);
+        $public = $this->request($admin, 'GET', '/players/' . $botId . '/public-profile');
+        self::assertSame('hard', $public->payload['data']['difficulty']);
+        self::assertArrayNotHasKey('profile', $public->payload['data']);
+        self::assertArrayNotHasKey('personality', $public->payload['data']);
+        self::assertSame(200, $this->request($admin, 'GET', '/admin/player-stats?limit=1&player_id=' . $botId)->status);
+
+        $created = $this->request($admin, 'POST', '/admin/accounts',
+            ['username' => 'pending_player', 'display_name' => 'Pending', 'role' => 'player'], id: 'new-account');
+        self::assertSame(201, $created->status, $created->payload['error']['code'] ?? '');
+        $accountId = $created->payload['data']['account']['account_id'];
+        self::assertTrue($created->payload['data']['account']['must_change_password']);
+        self::assertIsString($created->payload['data']['reset_credential']);
+        $safe = $this->request($admin, 'POST', '/admin/accounts',
+            ['username' => 'pending_player', 'display_name' => 'Pending', 'role' => 'player'], id: 'new-account');
+        self::assertSame(['operation_status' => 'completed'], $this->data($safe));
+        $list = $this->request($admin, 'GET', '/admin/accounts?limit=1');
+        self::assertCount(1, $list->payload['data']['items']);
+        self::assertIsString($list->payload['data']['next_cursor']);
+        self::assertStringEndsWith('Z', $list->payload['data']['items'][0]['created_at']);
+        $status = '/admin/accounts/' . $accountId . '/status';
+        self::assertSame(200, $this->request($admin, 'PATCH', $status, ['status' => 'disabled', 'reason' => 'Synthetic disable'])->status);
+        self::assertSame(200, $this->request($admin, 'PATCH', $status, ['status' => 'active', 'reason' => 'Synthetic enable'])->status);
+        $invite = $this->request($admin, 'POST', '/admin/invitations')->payload['data'];
+        $revoke = $this->request($admin, 'DELETE', '/admin/invitations/' . $invite['id']);
+        self::assertSame(200, $revoke->status, $revoke->payload['error']['code'] ?? '');
+        $this->assertCode('INVALID_INVITATION', $this->request($browser, 'POST', '/registrations', [
+            'username' => 'revoke_sample', 'display_name' => 'Sample', 'password' => self::password(),
+            'invitation_code' => $invite['invitation_code'],
+        ]));
+    }
+
+    private function newApi(string $origin, bool $loopback = false): Api
+    {
+        $s = $this->services;
+        return new Api(new Endpoints($s->auth, $s->identity, $s->funds, $s->history, $s->settings, $s->bots, $s->audit, $s->clock),
+            $s->auth, $s->rateLimiter, new RequestDedup($s->store, $s->clock, $s->requestKey), $s->audit, $origin, $loopback);
+    }
+
+    private function admin(): array
+    {
+        $password = self::password();
+        $account = $this->services->identity->bootstrapAdmin('sample_admin', 'Admin', $password);
+        $jar = [];
+        $this->request($jar, 'GET', '/auth/csrf');
+        self::assertSame(200, $this->request($jar, 'POST', '/auth/login', ['username' => 'sample_admin', 'password' => $password])->status);
+        return [$jar, $password, $account];
+    }
+
+    private static function password(): string
+    {
+        return bin2hex(random_bytes(16));
+    }
+
+    private function request(
+        array &$jar,
+        string $method,
+        string $path,
+        array $body = [],
+        ?string $id = null,
+        ?string $csrf = null,
+        string $contentType = 'application/json',
+        ?string $raw = null,
+        string $origin = self::ORIGIN,
+    ): Response {
+        $headers = ['origin' => $origin, 'x-request-id' => $id ?? 'http-test-' . ++$this->requestSequence];
+        if ($method !== 'GET') {
+            $anonymous = in_array($path, ['/auth/login', '/auth/reset-session', '/guest-sessions', '/registrations'], true);
+            $cookieName = $anonymous ? Endpoints::PREAUTH_CSRF : Endpoints::CSRF;
+            $headers['x-csrf-token'] = $csrf ?? ($jar[$cookieName] ?? '');
+            $headers['content-type'] = $contentType;
+        }
+        $encoded = $raw ?? ($method === 'GET' || $method === 'DELETE' ? ''
+            : json_encode((object) $body, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
+        $response = $this->api->handle(new Request($method, '/api/v1' . $path, $headers, $jar, $encoded, '127.0.0.1', true));
+        foreach ($response->cookies as $cookie) {
+            [$key, $value] = explode('=', explode(';', $cookie, 2)[0], 2);
+            if ($value === '') {
+                unset($jar[$key]);
+            } else {
+                $jar[$key] = rawurldecode($value);
+            }
+        }
+        return $response;
+    }
+
+    private function data(Response $response): array
+    {
+        return (array) $response->payload['data'];
+    }
+
+    private function assertCode(string $expected, Response $response): void
+    {
+        self::assertSame($expected, $response->payload['error']['code'] ?? null);
+    }
+}

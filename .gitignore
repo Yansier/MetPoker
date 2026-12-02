@@ -30,6 +30,8 @@ var/
 *.sqlite3-shm
 *.sqlite3-journal
 *.backup
+*.mpbk
+.metpoker-backup-*/
 *.bak
 *.log
 

@@ -2,13 +2,15 @@
 
 ## 1. 原则与运行配置
 
-SQLite 是永久事实源，PDO 参数绑定，UTC 时间以 ISO-8601/整数毫秒存储。每个连接启用 `PRAGMA foreign_keys=ON`；生产采用 WAL、`synchronous=FULL`（性能验收后才可调整）、`busy_timeout=5000`。写事务短小，`SQLITE_BUSY` 采用带抖动的有界退避，总计约 10 秒后返回可重试错误，不能无限等待。
+SQLite 是永久事实源，使用 PDO 参数绑定，持久时间以 UTC Unix 秒存储。每个连接启用 `PRAGMA foreign_keys=ON`；文件库采用 WAL、`synchronous=FULL` 和 `busy_timeout=5000`。关键写事务使用 `BEGIN IMMEDIATE`，SQLite 内部等待和应用退避共享约 10 秒预算，超时返回可重试错误。
 
-迁移使用单调版本、校验和及 `schema_migrations(version, name, checksum, applied_at)`；应用启动先验证版本，不自动执行未经运维确认的破坏性迁移。Phase 1A/1A.1 不创建数据库或运行迁移。
+迁移使用 SQLite `application_id`、单调版本和 `schema_migrations(version, name, checksum, applied_at)`。校验和包含上行与测试回滚 SQL，按 LF 归一。应用启动只验证已登记的迁移；未知数据库被拒绝，测试回滚仅适用于进程新建的临时库。
 
-余额性质金额使用 SQLite INTEGER，并加 `CHECK(value BETWEEN 0 AND 1000000000000)`；有符号流水增量和净盈亏允许负数，但绝对值及所有中间结果也不得超过 `1_000_000_000_000`。目标 PHP 必须为 64 位；该上限能被 PHP int、SQLite INTEGER 和 JavaScript Number 精确表示。ID 使用不可猜测字符串/UUID。
+余额使用 SQLite 整数存储类，范围为 0 至 `1_000_000_000_000`。有符号流水增量和净盈亏的绝对值及金额中间结果也受该上限约束。目标 PHP 必须为 64 位。应用生成的 ID 使用不可猜测字符串。
 
-## 2. 表结构草案
+## 2. Phase 2A 表结构
+
+内部持久时间使用 UTC Unix 秒，HTTP 用 ISO-8601。存在资金的 `STRICT` 表对金额用 `ANY` 加 `typeof(...) = 'integer'` 与范围检查，拒绝实数和数字字符串。房主访客外键指向 `guest_sessions.id`。`preauth_sessions`、`guest_sessions` 使用有期限并可撤销的独立主体。`reset_credentials` 与 `reset_authorizations` 分别记录原始凭证兑换和受限授权消费，绑定账号及授权代际。`rate_limits` 按作用域和安全摘要持久化计数。
 
 ### 身份与配置
 
@@ -30,10 +32,11 @@ SQLite 是永久事实源，PDO 参数绑定，UTC 时间以 ISO-8601/整数毫�
 | `rooms` | `id PK`, code UNIQUE, type normal/practice, `owner_account_id NULL FK`, `owner_guest_session_id NULL FK`, status, config_json, version；CHECK 恰有一个 owner；普通房必须 account，bot 不可为 owner |
 | `room_seats` | `room_id, seat_no UNIQUE`, player/guest 二选一，status；普通房禁止 guest；对非空 player_id 建 `WHERE status IN (...)` 的部分唯一索引，保证全局最多一个有效座位 |
 | `table_escrows` | `room_id, player_id` 复合主键，`balance CHECK>=0`, `version`; escrow 科目唯一定位房间与玩家，仅普通房 |
+| `bot_rebuy_decisions` | 普通房机器人 `keep_stack` 或 `leave` 结果及原请求版本，按房间、玩家和操作 ID 唯一且不可变。实际再买入由正式流水记录 |
 | `practice_stacks` | `room_id, participant_id UNIQUE`, `balance CHECK>=0`; 与 wallets/正式流水无 FK |
 | `hands` | `id PK`, room_id, sequential_no UNIQUE/room, type, status STARTED/SETTLED/VOIDED, config_snapshot, button_seat, started/settled_at |
 | `hand_checkpoints` | `hand_id PK`, participant_stacks_json, checksum, created_at；开手事务写入且不可改 |
-| `hand_participants` | `hand_id, player_id/guest_id`, seat, opening_stack, gross_committed, uncalled_returned, net_committed, pot_awarded, final_stack, result；唯一约束 |
+| `hand_participants` | `hand_id, player_id`，同手玩家、座位分别唯一。记录开局栈、总投入、未跟注退还、净投入、奖励、终局栈及净盈亏。本阶段仅持久化正式手 |
 | `pots` / `pot_awards` | 每手各层金额、资格摘要；`hand_id,pot_no,player_id` 唯一，奖励非负 |
 | `hand_settlements` | `hand_id UNIQUE`, settlement_key UNIQUE, totals/checksum, committed_at；幂等屏障 |
 
@@ -44,12 +47,12 @@ SQLite 是永久事实源，PDO 参数绑定，UTC 时间以 ISO-8601/整数毫�
 | 表 | 关键字段/约束 |
 |---|---|
 | `ledger_transactions` | `id PK`, `business_type`, `business_key UNIQUE`, actor, reason, created_at |
-| `ledger_entries` | transaction_id, player_id, `room_id NULL`, account_kind wallet/escrow/system, `delta` 有符号整数, balance_after>=0；escrow 分录必须同时含 room_id |
-| `player_stats` | player_id PK, hands_played/won/split, net_game_profit, max_win/loss, peak_assets, admin_grants/deductions, version |
+| `ledger_entries` | wallet 必须含 Player 和余额，escrow 必须含 Player、room 和余额。system 为发行/回收对手方，其 player_id、room_id、balance_after 为空，delta 有符号 |
+| `player_stats` | player_id PK, hands_played, hands_won, split_pot_hands, net_game_profit, max_win/loss, peak_assets, admin_grants/deductions, version |
 | `hand_type_stats` | player_id, hand_category UNIQUE, count |
-| `admin_audit_logs` | id, actor_account_id, action, target_type/id, before/after 安全摘要, request_id, ip 摘要, created_at；追加写 |
+| `admin_audit_logs` | id, actor_kind account/cli/system, 可空 actor_account_id, action, target_type/id, summary_json, request_id, created_at |
 | `recovery_runs` | id, recovery_key UNIQUE, hand/room, action, result, audit payload, created_at |
-| `request_dedup` | `principal_id, request_id` 复合唯一键, payload_hash, 经过该 principal 投影的 result_code/response_json, expires_at |
+| `request_dedup` | `principal_id, request_id` 复合唯一键, 带密钥 fingerprint, 安全 result_code/response_json, expires_at |
 
 流水 delta 可为有符号，但余额、桌栈和池不得为负。管理员调整通过 system 发行/回收科目解释总量变化；游戏转移的所有分录净和必须为零。
 
@@ -82,7 +85,9 @@ SQLite 是永久事实源，PDO 参数绑定，UTC 时间以 ISO-8601/整数毫�
 3. **结算事务提交成功、广播前崩溃**：存在 SETTLED/settlement；不得回滚或再次派奖。客户端重连从数据库快照得到结果。
 4. **恢复后关闭旧房间**：对每位玩家用唯一返还键把 escrow 原子返还钱包；重复运行只读取既有结果。
 
-恢复任务在实时服务接收新手牌前运行。状态和 settlement 屏障必须在同一事务提交，禁止“先改余额后标完成”。恢复差异不通过增发筹码修正；守恒失败则隔离房间并要求人工审计。
+Phase 2A 由受控命令对指定 STARTED 手牌执行作废，先比对检查点、托管和流水。差异立即阻断该操作，保留事实供审计。Phase 2B 的就绪门禁将编排启动扫描、安全隔离旧房间、返还和广播。状态和 settlement 屏障须在同一事务提交。
+
+文件备份用 `VACUUM INTO` 形成包含已提交 WAL 变更的一致副本，校验完整性、外键、迁移校验和及正式资金。格式 `MPBK1` 以 Sodium XChaCha20-Poly1305 secretstream 认证加密，绑定格式与 key ID。隔离恢复只发布至新文件，保留账目、历史、业务键和请求去重。恢复事务递增账号授权代际，撤销完整和受限会话、重置、预认证、游客及已发行邀请，要求重新登录或签发。
 
 ## 5. 并发、备份与恢复
 
