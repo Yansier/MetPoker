@@ -26,6 +26,8 @@ final class HttpLoopbackTest extends TestCase
             chmod($keyFile, 0600);
             $services = new Services($store, $key);
             $services->migrations->migrate();
+            $password = bin2hex(random_bytes(16));
+            $services->identity->bootstrapAdmin('native_player', 'Player', $password);
 
             $listener = stream_socket_server('tcp://127.0.0.1:0');
             self::assertIsResource($listener);
@@ -87,7 +89,33 @@ final class HttpLoopbackTest extends TestCase
             self::assertSame(403, $status);
             self::assertSame('ORIGIN_NOT_ALLOWED', $wrongOrigin['error']['code']);
             self::assertSame(1, $store->one('SELECT count(*) AS count FROM guest_sessions')['count']);
-            self::assertFalse(str_contains((string) file_get_contents($logFile), $csrf));
+
+            $jar = [];
+            self::assertSame(200, $this->sendWithJar($origin, $jar, 'GET', '/auth/csrf', 'player-bootstrap')[0]);
+            self::assertSame(200, $this->sendWithJar($origin, $jar, 'POST', '/auth/login', 'player-login', [
+                'username' => 'native_player', 'password' => $password,
+            ])[0]);
+            $beforeGuest = $jar;
+            [$deniedStatus, $deniedHeaders, $denied] = $this->sendWithJar(
+                $origin, $jar, 'POST', '/guest-sessions', 'player-guest', ['display_name' => 'Guest'],
+            );
+            $afterGuest = $jar;
+            [$nicknameStatus, , $nickname] = $this->sendWithJar(
+                $origin, $jar, 'PATCH', '/players/me', 'player-nickname', ['display_name' => 'Still Signed In'],
+            );
+            [$logoutStatus] = $this->sendWithJar($origin, $jar, 'POST', '/auth/logout', 'player-logout');
+            self::assertSame([409, 200, 200], [$deniedStatus, $nicknameStatus, $logoutStatus]);
+            self::assertSame('ACTIVE_PLAYER_SESSION', $denied['error']['code']);
+            self::assertArrayNotHasKey('set-cookie', $deniedHeaders);
+            self::assertSame($beforeGuest, $afterGuest);
+            self::assertSame('Still Signed In', $nickname['data']['display_name']);
+            self::assertSame(401, $this->sendWithJar($origin, $jar, 'GET', '/auth/me', 'player-after-logout')[0]);
+            self::assertSame(1, $store->one('SELECT count(*) AS count FROM guest_sessions')['count']);
+
+            $log = (string) file_get_contents($logFile);
+            foreach ([$csrf, $password, $beforeGuest[Endpoints::SESSION], $beforeGuest[Endpoints::CSRF]] as $secret) {
+                self::assertFalse(str_contains($log, $secret));
+            }
         } finally {
             if (is_resource($process)) {
                 proc_terminate($process);
@@ -118,6 +146,37 @@ final class HttpLoopbackTest extends TestCase
             usleep(20_000);
         } while (microtime(true) < $deadline);
         self::fail('The owned loopback PHP process did not open its listener.');
+    }
+
+    /** @return array{int, array<string, list<string>>, array<string, mixed>} */
+    private function sendWithJar(string $origin, array &$jar, string $method, string $path, string $requestId, array $body = []): array
+    {
+        $headers = ['X-Request-ID: ' . $requestId];
+        if ($jar !== []) {
+            $pairs = [];
+            foreach ($jar as $name => $value) {
+                $pairs[] = $name . '=' . $value;
+            }
+            $headers[] = 'Cookie: ' . implode('; ', $pairs);
+        }
+        $json = '';
+        if ($method !== 'GET') {
+            $csrfName = in_array($path, ['/auth/login', '/guest-sessions'], true) ? Endpoints::PREAUTH_CSRF : Endpoints::CSRF;
+            $headers[] = 'Origin: ' . $origin;
+            $headers[] = 'Content-Type: application/json';
+            $headers[] = 'X-CSRF-Token: ' . ($jar[$csrfName] ?? '');
+            $json = json_encode((object) $body, JSON_THROW_ON_ERROR);
+        }
+        $response = $this->send($method, $origin . '/api/v1' . $path, $headers, $json);
+        foreach ($response[1]['set-cookie'] ?? [] as $line) {
+            [$name, $value] = explode('=', explode(';', $line, 2)[0], 2);
+            if ($value === '') {
+                unset($jar[$name]);
+            } else {
+                $jar[$name] = $value;
+            }
+        }
+        return $response;
     }
 
     /** @return array{int, array<string, list<string>>, array<string, mixed>} */

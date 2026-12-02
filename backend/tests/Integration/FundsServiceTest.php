@@ -9,6 +9,7 @@ use MetPoker\Application\Funds\FundsService;
 use MetPoker\Application\Funds\HandSettlementService;
 use MetPoker\Application\Funds\HistoryService;
 use MetPoker\Application\Funds\HoleCardsCipher;
+use MetPoker\Application\Funds\Ledger;
 use MetPoker\Application\Persistence\Audit;
 use MetPoker\Application\Persistence\Clock;
 use MetPoker\Domain\Poker\Betting\ActionType;
@@ -17,7 +18,9 @@ use MetPoker\Domain\Poker\Game\PokerHand;
 use MetPoker\Domain\Poker\Table\Seat;
 use MetPoker\Infrastructure\Persistence\MigrationRunner;
 use MetPoker\Infrastructure\Persistence\SqliteStore;
+use MetPoker\Infrastructure\PhaseTwo\BackupService;
 use MetPoker\Infrastructure\PhaseTwo\RandomIds;
+use MetPoker\Infrastructure\PhaseTwo\Services;
 use MetPoker\Tests\Support\DeckFactory;
 use MetPoker\Tests\Support\HandDriver;
 use PDOException;
@@ -60,6 +63,7 @@ final class FundsServiceTest extends TestCase
 
     protected function tearDown(): void
     {
+        $this->store->close();
         unset($this->store, $this->funds, $this->settlements, $this->history);
         foreach ([$this->path . '-wal', $this->path . '-shm', $this->path] as $file) {
             if (is_file($file)) {
@@ -340,6 +344,197 @@ final class FundsServiceTest extends TestCase
         $next = $fresh->autoRebuyBot('room-one', 'bot', 'rebuy-test-distinct', 5, self::NOW + 3);
         self::assertSame(['wallet_buy_in', 2_099, 10_000], [$next['outcome'], $next['wallet_balance'], $next['escrow_balance']]);
         self::assertSame(1, $this->countRows('ledger_transactions', "business_type='TOP_UP'"));
+    }
+
+    public function testBuyInBlocksTopUpWithSamePermanentOperationWithoutHttpDedup(): void
+    {
+        $buy = $this->funds->buyIn('room-one', '1001', 1, 5_000, 'shared-operation', 1, self::NOW);
+        self::assertSame($buy, $this->funds->buyIn('room-one', '1001', 1, 5_000, 'shared-operation', 1, self::NOW + 1));
+        $this->tableMoveConflict(fn () => $this->funds->buyIn('room-one', '1001', 2, 5_000, 'shared-operation', 1, self::NOW));
+        self::assertSame(0, $this->countRows('request_dedup'));
+        $before = $this->tableMoveState();
+        $this->tableMoveConflict(fn () => $this->funds->topUp('room-one', '1001', 1_000, 'shared-operation', 2, self::NOW));
+        self::assertSame($before, $this->tableMoveState());
+
+        $topUp = $this->funds->topUp('room-one', '1001', 1_000, 'new-operation', 2, self::NOW);
+        self::assertSame([94_000, 6_000], [$topUp['wallet_balance'], $topUp['escrow_balance']]);
+        self::assertSame($topUp, $this->funds->topUp('room-one', '1001', 1_000, 'new-operation', 2, self::NOW + 1));
+        $this->tableMoveConflict(fn () => $this->funds->topUp('room-one', '1001', 2_000, 'new-operation', 2, self::NOW));
+        $this->tableMoveConflict(fn () => $this->funds->topUp('room-one', '1001', 1_000, 'new-operation', 3, self::NOW));
+    }
+
+    public function testTopUpBlocksBuyInWithSamePermanentOperationAfterVacatingSeat(): void
+    {
+        $this->funds->buyIn('room-one', '1001', 1, 5_000, 'initial-seat', 1, self::NOW);
+        $this->funds->topUp('room-one', '1001', 1_000, 'shared-operation', 2, self::NOW);
+        $this->funds->returnEscrow('room-one', '1001', 'return-funds', self::NOW);
+        $before = $this->tableMoveState();
+        $this->tableMoveConflict(fn () => $this->funds->buyIn('room-one', '1001', 1, 3_000, 'shared-operation', 4, self::NOW));
+        self::assertSame($before, $this->tableMoveState());
+    }
+
+    public function testRobotBuyInAndNoTransferDecisionShareTheOperationKey(): void
+    {
+        $this->player('bot', null);
+        $this->funds->buyIn('room-one', 'bot', 1, 5_000, 'bot-initial-seat', 1, self::NOW);
+        $before = $this->tableMoveState('bot');
+        $this->error('IDEMPOTENCY_KEY_REUSED', fn () => $this->funds->autoRebuyBot('room-one', 'bot', 'bot-initial-seat', 2, self::NOW));
+        self::assertSame($before, $this->tableMoveState('bot'));
+        self::assertSame(0, $this->countRows('bot_rebuy_decisions'));
+
+        $keep = ['outcome' => 'keep_stack', 'amount' => 0];
+        self::assertSame($keep, $this->funds->autoRebuyBot('room-one', 'bot', 'bot-keep', 2, self::NOW));
+        $this->funds->returnEscrow('room-one', 'bot', 'bot-return', self::NOW);
+        $before = $this->tableMoveState('bot');
+        $this->tableMoveConflict(fn () => $this->funds->buyIn('room-one', 'bot', 1, 5_000, 'bot-keep', 3, self::NOW));
+        self::assertSame($before, $this->tableMoveState('bot'));
+        self::assertSame($keep, $this->funds->autoRebuyBot('room-one', 'bot', 'bot-keep', 2, self::NOW + 1));
+    }
+
+    public function testLegacyTableMoveReceiptsStillReplayAfterOpeningAndBackupRestore(): void
+    {
+        $legacyBuy = $this->writeLegacyTableMove('BUY_IN', 'shared-history', 5_000, 1);
+        $legacyTopUp = $this->writeLegacyTableMove('TOP_UP', 'shared-history', 1_000, 2);
+        $legacyTopUpOnly = $this->writeLegacyTableMove('TOP_UP', 'top-up-history', 1_000, 3);
+        $this->player('bot', null);
+        $legacyBotBuy = $this->writeLegacyTableMove('BUY_IN', 'shared-history', 2_000, 4, 'bot');
+        $this->store->execute(
+            "INSERT INTO bot_rebuy_decisions VALUES ('room-one','bot','shared-history',5,'keep_stack',?)",
+            [self::NOW],
+        );
+        $legacyTransactions = $this->store->all('SELECT * FROM ledger_transactions ORDER BY id');
+        $legacyEntries = $this->store->all('SELECT * FROM ledger_entries ORDER BY id');
+        $migrationState = $this->store->all('SELECT * FROM schema_migrations ORDER BY version');
+        $legacyDecisions = $this->store->all('SELECT * FROM bot_rebuy_decisions');
+
+        $ids = new RandomIds();
+        $backups = new BackupService(Services::migrationDirectory(), $this->clock, $ids, 'legacy-fixture', random_bytes(32));
+        $archive = $this->path . '.backup';
+        $restoredFile = $this->path . '.restored';
+        $restored = null;
+        try {
+            $backups->create($this->store, $archive);
+            $backups->restore($archive, $restoredFile);
+            $restored = SqliteStore::open($restoredFile);
+            foreach ([$this->store, $restored] as $connection) {
+                (new MigrationRunner($connection, Services::migrationDirectory(), $this->clock))->verify();
+                $funds = new FundsService($connection, $ids, new Audit($connection, $this->clock, $ids));
+                self::assertSame($legacyBuy, $funds->buyIn('room-one', '1001', 1, 5_000, 'shared-history', 1, self::NOW + 1));
+                self::assertSame($legacyTopUp, $funds->topUp('room-one', '1001', 1_000, 'shared-history', 2, self::NOW + 1));
+                self::assertSame($legacyTopUpOnly, $funds->topUp('room-one', '1001', 1_000, 'top-up-history', 3, self::NOW + 1));
+                self::assertSame($legacyBotBuy, $funds->buyIn('room-one', 'bot', 2, 2_000, 'shared-history', 4, self::NOW + 1));
+                self::assertSame(['outcome' => 'keep_stack', 'amount' => 0],
+                    $funds->autoRebuyBot('room-one', 'bot', 'shared-history', 5, self::NOW + 1));
+                $this->tableMoveConflict(fn () => $funds->buyIn('room-one', '1001', 2, 5_000, 'shared-history', 1, self::NOW));
+                $this->tableMoveConflict(fn () => $funds->buyIn('room-one', '1001', 1, 5_000, 'top-up-history', 5, self::NOW));
+                $this->tableMoveConflict(fn () => $funds->topUp('room-one', '1001', 3_000, 'shared-history', 2, self::NOW));
+                $this->tableMoveConflict(fn () => $funds->topUp('room-one', 'bot', 1_000, 'shared-history', 5, self::NOW));
+                self::assertSame($legacyTransactions, $connection->all('SELECT * FROM ledger_transactions ORDER BY id'));
+                self::assertSame($legacyEntries, $connection->all('SELECT * FROM ledger_entries ORDER BY id'));
+                self::assertSame($migrationState, $connection->all('SELECT * FROM schema_migrations ORDER BY version'));
+                self::assertSame($legacyDecisions, $connection->all('SELECT * FROM bot_rebuy_decisions'));
+                self::assertSame([191_000, 9_000, 200_000, 6], array_values($funds->verifyAccounting()));
+                self::assertSame(['version' => 5], $connection->one("SELECT version FROM rooms WHERE id='room-one'"));
+            }
+        } finally {
+            $restored?->close();
+            foreach ([$archive, $restoredFile . '-wal', $restoredFile . '-shm', $restoredFile] as $file) {
+                if (is_file($file)) {
+                    unlink($file);
+                }
+            }
+        }
+    }
+
+    /** Builds v3 financial rows with the written keys and fingerprints of Phase 2A. */
+    private function writeLegacyTableMove(string $type, string $operationId, int $amount, int $roomVersion, string $player = '1001'): array
+    {
+        return $this->store->write(function () use ($type, $operationId, $amount, $roomVersion, $player): array {
+            $seat = $type === 'BUY_IN' ? ($player === 'bot' ? 2 : 1) : null;
+            $scope = ['room-one', $player, $operationId];
+            if ($seat !== null) {
+                $this->store->execute("INSERT INTO room_seats VALUES ('room-one',?,?,NULL,'occupied',?)", [$seat, $player, self::NOW]);
+                $this->store->execute("INSERT INTO table_escrows(room_id,player_id,balance,updated_at) VALUES ('room-one',?,0,?)", [$player, self::NOW]);
+            }
+            $wallet = $this->funds->wallet($player)['balance'] - $amount;
+            $escrow = $this->funds->escrow('room-one', $player)['balance'] + $amount;
+            $this->store->execute('UPDATE wallets SET balance=?,version=version+1 WHERE player_id=?', [$wallet, $player]);
+            $this->store->execute("UPDATE table_escrows SET balance=?,version=version+1 WHERE room_id='room-one' AND player_id=?", [$escrow, $player]);
+            $this->store->execute("UPDATE rooms SET version=version+1 WHERE id='room-one'");
+            $receipt = (new Ledger($this->store, new RandomIds()))->record(
+                $type, $scope, [$seat, $amount, $roomVersion],
+                ['wallet_balance' => $wallet, 'escrow_balance' => $escrow, 'room_version' => $roomVersion + 1, 'amount' => $amount],
+                [Ledger::entry('wallet', $player, null, -$amount, $wallet), Ledger::entry('escrow', $player, 'room-one', $amount, $escrow)],
+                self::NOW, 'system',
+            );
+            $stored = $this->store->one('SELECT business_key,fingerprint FROM ledger_transactions WHERE id=?', [$receipt['transaction_id']]);
+            self::assertSame([
+                'business_key' => hash('sha256', json_encode([$type, ...$scope], JSON_THROW_ON_ERROR)),
+                'fingerprint' => hash('sha256', json_encode([$seat, $amount, $roomVersion], JSON_THROW_ON_ERROR)),
+            ], $stored);
+            return $receipt;
+        });
+    }
+
+    public function testConcurrentBuyInAndTopUpWithSameOperationCommitOnlyOneTransfer(): void
+    {
+        $process = null;
+        $pipes = [];
+        try {
+            $this->store->write(function () use (&$process, &$pipes): void {
+                $process = proc_open(
+                    [PHP_BINARY, dirname(__DIR__) . '/Support/funds-race-worker.php', $this->path, 'shared-operation'],
+                    [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                    $pipes,
+                    options: ['bypass_shell' => true],
+                );
+                self::assertIsResource($process);
+                fclose($pipes[0]);
+                self::assertSame("ready version=1\n", str_replace("\r", '', (string) fgets($pipes[1])));
+                $this->funds->buyIn('room-one', '1001', 1, 5_000, 'shared-operation', 1, self::NOW);
+                // Give the other connection time to attempt its write while this one holds BEGIN IMMEDIATE.
+                usleep(70_000);
+            });
+            self::assertSame('IDEMPOTENCY_KEY_REUSED', trim((string) stream_get_contents($pipes[1])));
+            self::assertSame('', trim((string) stream_get_contents($pipes[2])));
+        } finally {
+            foreach ($pipes as $pipe) {
+                if (is_resource($pipe)) {
+                    fclose($pipe);
+                }
+            }
+            if (is_resource($process)) {
+                $exit = proc_close($process);
+            }
+        }
+        self::assertSame(0, $exit);
+        self::assertSame(1, $this->countRows('ledger_transactions', "business_type IN ('BUY_IN', 'TOP_UP')"));
+        self::assertSame(1, $this->countRows('room_seats', "status='occupied'"));
+        self::assertSame(5_000, $this->funds->verifyAccounting()['escrow_total']);
+    }
+
+    private function tableMoveState(string $player = '1001'): array
+    {
+        return [
+            'wallet' => $this->funds->wallet($player),
+            'escrow' => $this->funds->escrow('room-one', $player),
+            'seats' => $this->store->all('SELECT * FROM room_seats ORDER BY room_id,seat_no'),
+            'room' => $this->store->one("SELECT * FROM rooms WHERE id='room-one'"),
+            'transactions' => $this->store->all('SELECT * FROM ledger_transactions ORDER BY id'),
+            'entries' => $this->store->all('SELECT * FROM ledger_entries ORDER BY id'),
+        ];
+    }
+
+    private function tableMoveConflict(callable $attempt): void
+    {
+        try {
+            $receipt = $attempt();
+        } catch (ApplicationError $error) {
+            self::assertSame('IDEMPOTENCY_KEY_REUSED', $error->errorCode);
+            self::assertSame(409, $error->status);
+            return;
+        }
+        self::fail('Conflicting transfer committed: ' . json_encode($receipt, JSON_THROW_ON_ERROR));
     }
 
     public function testConcurrentWalletBuyInsFromTwoProcessesCannotOverspend(): void

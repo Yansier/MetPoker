@@ -42,6 +42,8 @@ php bin/metpoker.php ledger:verify
 
 `key:create` 仅创建新文件。`db:migrate` 会校验既有迁移和数据库状态。现有工作库继续使用原密钥。`db:test-rollback` 自行创建临时数据库完成回滚演练。
 
+Phase 2A 到 Phase 2A.1 为代码升级，SQLite 仍为迁移版本 3。升级前保留已验证备份，切换后执行 `db:verify` 和 `ledger:verify`。同一数据库的资金写入须使用已更新的进程，因为旧版本仍会按买入和追加分别查重。Phase 2A 的加密备份可以直接恢复到隔离新库，并保留精确重放所需的回执和业务键。
+
 首管理员只通过本机 CLI 创建。通过标准输入传入密码，PowerShell 以 UTF-8 向 PHP 传输。以下名称为本地示例，可替换。
 
 ```powershell

@@ -58,13 +58,17 @@ SQLite 是永久事实源，使用 PDO 参数绑定，持久时间以 UTC Unix �
 
 邀请码注册使用单个 `BEGIN IMMEDIATE` 事务：按 code_hash 验证未撤销、未过期、used_count=0，条件更新为已使用，然后创建 Account、Human Player、初始钱包和初始流水；任一步失败全部回滚。唯一/条件更新保证并发只能成功一次。
 
+禁用账号须在同一 `BEGIN IMMEDIATE` 写事务内复核管理员授权和目标状态。若目标为最后一个 `role=admin`、`status=active` 的账号，则返回 `LAST_ACTIVE_ADMIN`，不改变账号、授权代际、会话、成功审计或成功去重记录。
+
 ## 3. 守恒式与事务
 
 全局正式筹码：`Σ(wallet.balance) + Σ(table_escrow.balance)`。本手进行中 escrow 保持开手检查点余额，实时桌栈/投入/底池只是同一价值的内存拆分，资产统计不得重复相加。只有 `INITIAL_GRANT` 和 `ADMIN_ADJUSTMENT` 允许改变总量；练习筹码排除。
 
 ### 买入/追加
 
-以 `(room_id, player_id, operation_id)` 为业务唯一键。`BEGIN IMMEDIATE` 后校验房间/边界、钱包版本和金额；钱包减 X、escrow 加 X、写一笔事务及两条分录，最后提交。重复业务键返回先前结果；余额不足整个事务回滚。追加只在两手间计入可用桌栈。
+买入和追加共享 `(room_id, player_id, operation_id)` 永久业务键。`BEGIN IMMEDIATE` 内先查询该键下的已提交操作，再校验房间、钱包版本和金额。钱包减 X、escrow 加 X、写一笔事务及两条分录，最后提交。原请求重放返回保存结果；同键换类型、座位、金额、预期房间版本或其他业务参数返回 `IDEMPOTENCY_KEY_REUSED`。余额不足或业务冲突时整笔事务回滚。追加只在两手间计入可用桌栈。
+
+Phase 2A.1 在同一事务内查询 `BUY_IN`、`TOP_UP` 及适用的机器人既有决策，继续使用已有的索引键格式。新流水指纹包含具体类型与语义参数。旧指纹仍可用于同类型原请求的重放。若旧库已有同键的买入和追加，两笔原回执仍保留，重放不会新增资金动作。机器人 `keep_stack`、`leave` 也保留原请求版本并占用该键。迁移 001–003 和已提交的流水原样保留。
 
 ### 手牌结算
 

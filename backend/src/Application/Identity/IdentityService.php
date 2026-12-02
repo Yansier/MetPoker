@@ -140,6 +140,12 @@ final class IdentityService
                 return IdentityRows::account($account);
             }
             if ($status === 'disabled') {
+                if ($account['role'] === 'admin' && $this->store->one(
+                    "SELECT 1 FROM accounts WHERE role = 'admin' AND status = 'active' AND id <> ? LIMIT 1",
+                    [$accountId],
+                ) === null) {
+                    throw new ApplicationError('LAST_ACTIVE_ADMIN', 409);
+                }
                 $this->store->execute("UPDATE accounts SET status = 'disabled',auth_generation = auth_generation + 1,updated_at = ? WHERE id = ?",
                     [$now, $accountId]);
                 IdentityRows::revokeAccountSessions($this->store, $accountId, $now);

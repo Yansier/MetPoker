@@ -32,10 +32,12 @@ Phase 2A 要求修改请求使用 `X-CSRF-Token`、精确匹配允许的 Origin�
 | `GET /auth/me` | U/P | 最小账号状态、must_change_password；U 不返回游戏/钱包入口数据 |
 | `GET /auth/sessions` | P/Self | 自己的活跃完整会话安全元数据 |
 | `DELETE /auth/sessions/{id}` | P/Self | 撤销指定自己的会话 |
-| `POST /guest-sessions` | 预认证且开关启用 | display_name，创建短时游客会话与临时 Guest Player |
+| `POST /guest-sessions` | 预认证且开关启用，当前无 P 或 U | `display_name`，创建短时游客会话与临时 Guest Player。已有有效 P 返回 `409 ACTIVE_PLAYER_SESSION`，保留原会话与 CSRF Cookie |
 | `POST /registrations` | 预认证及注册开关/有效邀请 | `username`、`display_name`、`password`、可选 `invitation_code`。邀请 7 天/一次，消费与 Account、Human Player 和初始钱包同事务 |
 
 登录失败统一 `AUTH_INVALID_CREDENTIALS`。重置或禁用递增授权代际并撤销旧 HTTP 会话。重复重置撤销旧凭证和旧 U 授权。凭证兑换和成功改密分别只能提交一次。U 仅可查自身认证状态、改密和登出。WS 断连与当前手安全收尾由 Phase 2B 接入。
+
+游客签发在写事务内重新检查当前会话，命中既有成功记录的重试也执行该检查。已有有效 P 时拒绝创建和重放，不发送 `Set-Cookie`。U 仍返回 `403 PASSWORD_CHANGE_REQUIRED`。
 
 P 会话绝对有效 7 天、空闲有效 24 小时；预认证有效 1 小时，游客有效 24 小时，重置凭证有效 15 分钟。P 登录的密码校验开启 15 分钟近期认证窗口。从 U 升级的 P 需要单独重新认证才能调用管理接口。
 
@@ -83,7 +85,7 @@ P 会话绝对有效 7 天、空闲有效 24 小时；预认证有效 1 小时�
 | 方法与路径 | 说明 |
 |---|---|
 | `GET/POST /admin/accounts` | 查询/创建账号，创建接受 `username`、`display_name`、`role`，首次响应包含一次性 `reset_credential` |
-| `PATCH /admin/accounts/{id}/status` | 禁用/解禁，要求理由；禁用撤销会话 |
+| `PATCH /admin/accounts/{id}/status` | 禁用/解禁，要求理由。禁用会撤销会话。试图禁用最后一个 `status=active` 的管理员时返回 `409 LAST_ACTIVE_ADMIN`，账号、授权和既有会话保持有效 |
 | `POST /admin/accounts/{id}/password-reset` | 生成一次性重置流程，撤销全部旧会话，置 must_change_password |
 | `GET/POST /admin/invitations` | 查询安全元数据或签发单次邀请，原始码只在首次签发返回 |
 | `DELETE /admin/invitations/{id}` | 撤销指定邀请 |
@@ -107,6 +109,8 @@ POST /api/v1/rooms/r_123/buy-ins
 
 成功返回钱包与桌托管的新余额、事务 ID 和 queued 状态。相同 X-Request-ID、相同 payload 重试返回相同事务；相同 ID 不同 payload 返回 `409 IDEMPOTENCY_KEY_REUSED`。
 
+普通房买入与追加在资金应用层共享永久业务键 `(room_id, player_id, operation_id)`。原请求重放返回已保存结果；以同键提交不同操作类型或参数返回 `409 IDEMPOTENCY_KEY_REUSED`。这项保护独立于 HTTP 去重的有效期。
+
 管理员扣除：
 
 ```json
@@ -125,6 +129,8 @@ POST /api/v1/admin/wallet-adjustments
 | 403 | `FORBIDDEN`, `ACCOUNT_DISABLED`, `PASSWORD_CHANGE_REQUIRED` | 身份有效但无权 |
 | 404 | `RESOURCE_NOT_FOUND` | 不存在或为防枚举而隐藏 |
 | 409 | `VERSION_CONFLICT`, `ROOM_STATE_CONFLICT`, `INSUFFICIENT_WALLET_BALANCE`, `IDEMPOTENCY_KEY_REUSED` | 状态冲突 |
+| 409 | `LAST_ACTIVE_ADMIN` | 禁用会使活跃管理员数降为零 |
+| 409 | `ACTIVE_PLAYER_SESSION` | 当前有效 P 会话与游客签发冲突 |
 | 422 | `RULE_VIOLATION`, `INVALID_BUY_IN` | 语义合法但违反领域规则 |
 | 429 | `RATE_LIMITED` | 限速，带 Retry-After |
 | 503 | `DATABASE_BUSY`, `SERVICE_RECOVERING` | 有界重试后不可用 |

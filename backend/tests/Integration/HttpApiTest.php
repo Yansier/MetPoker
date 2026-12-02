@@ -87,6 +87,59 @@ final class HttpApiTest extends TestCase
         self::assertSame(0, $this->services->store->one('SELECT count(*) AS count FROM wallets')['count']);
     }
 
+    public function testPlayerCannotCreateGuestAndKeepsTheOriginalCsrf(): void
+    {
+        [$jar] = $this->admin();
+        $before = $jar;
+        $denied = $this->request($jar, 'POST', '/guest-sessions', ['display_name' => 'Guest'], id: 'guest-while-player');
+        $after = $jar;
+        $nickname = $this->request($jar, 'PATCH', '/players/me', ['display_name' => 'Still Signed In']);
+        $logout = $this->request($jar, 'POST', '/auth/logout');
+
+        self::assertSame([409, 200, 200], [$denied->status, $nickname->status, $logout->status]);
+        $this->assertCode('ACTIVE_PLAYER_SESSION', $denied);
+        self::assertSame([], $denied->cookies);
+        self::assertSame($before, $after);
+        self::assertSame('Still Signed In', $this->data($nickname)['display_name']);
+        self::assertSame(401, $this->request($jar, 'GET', '/auth/me')->status);
+        foreach (['guest_sessions', 'guest_players'] as $table) {
+            self::assertSame(0, $this->services->store->one('SELECT count(*) AS count FROM ' . $table)['count']);
+        }
+        self::assertNull($this->services->store->one('SELECT request_id FROM request_dedup WHERE request_id = ?', ['guest-while-player']));
+    }
+
+    public function testGuestCreationReplayRechecksTheCurrentPlayerSession(): void
+    {
+        $password = self::password();
+        $this->services->identity->bootstrapAdmin('guest_replay', 'Guest Replay', $password);
+        $jar = [];
+        $this->request($jar, 'GET', '/auth/csrf');
+        $guestData = ['display_name' => 'Guest'];
+        $issued = $this->request($jar, 'POST', '/guest-sessions', $guestData, id: 'same-guest');
+        self::assertSame(201, $issued->status);
+        self::assertArrayHasKey(Endpoints::GUEST, $jar);
+        $guestReplay = $this->request($jar, 'POST', '/guest-sessions', $guestData, id: 'same-guest');
+        self::assertSame(201, $guestReplay->status);
+        self::assertSame(['operation_status' => 'completed'], $this->data($guestReplay));
+        self::assertSame([], $guestReplay->cookies);
+        self::assertSame(403, $this->request($jar, 'GET', '/auth/me')->status);
+        self::assertSame(403, $this->request($jar, 'POST', '/auth/logout')->status);
+
+        $preauth = $jar[Endpoints::PREAUTH];
+        $login = $this->request($jar, 'POST', '/auth/login', ['username' => 'guest_replay', 'password' => $password]);
+        self::assertSame(200, $login->status);
+        self::assertSame($preauth, $jar[Endpoints::PREAUTH]);
+        $before = $jar;
+        $playerReplay = $this->request($jar, 'POST', '/guest-sessions', $guestData, id: 'same-guest');
+        self::assertSame(409, $playerReplay->status);
+        $this->assertCode('ACTIVE_PLAYER_SESSION', $playerReplay);
+        self::assertSame([], $playerReplay->cookies);
+        self::assertSame($before, $jar);
+        self::assertSame(200, $this->request($jar, 'GET', '/auth/me')->status);
+        self::assertSame(1, $this->services->store->one('SELECT count(*) AS count FROM guest_sessions')['count']);
+        self::assertSame(1, $this->services->store->one('SELECT count(*) AS count FROM guest_players')['count']);
+    }
+
     public function testAdminAdjustmentReplayRechecksFreshAuthorityAndStrictMoneyType(): void
     {
         [$admin, $password, $account] = $this->admin();
@@ -182,6 +235,11 @@ final class HttpApiTest extends TestCase
         foreach (['/auth/csrf', '/auth/sessions', '/players/me', '/wallet/me/transactions', '/hands', '/admin/accounts'] as $path) {
             $this->assertCode('PASSWORD_CHANGE_REQUIRED', $this->request($alice, 'GET', $path));
         }
+        $restrictedGuest = $this->request($alice, 'POST', '/guest-sessions', ['display_name' => 'Guest']);
+        self::assertSame(403, $restrictedGuest->status);
+        $this->assertCode('PASSWORD_CHANGE_REQUIRED', $restrictedGuest);
+        self::assertSame([], $restrictedGuest->cookies);
+        self::assertSame($restrictedSession, $alice[Endpoints::SESSION]);
         self::assertGreaterThanOrEqual(400, $this->request($alice, 'POST', '/auth/change-password', ['new_password' => 'short'])->status);
         self::assertTrue($this->request($alice, 'GET', '/auth/me')->payload['data']['must_change_password']);
         $newPassword = self::password();
@@ -283,6 +341,62 @@ final class HttpApiTest extends TestCase
             'username' => 'revoke_sample', 'display_name' => 'Sample', 'password' => self::password(),
             'invitation_code' => $invite['invitation_code'],
         ]));
+    }
+
+    public function testLastActiveAdminDisableIsRejectedWithoutRevokingSessionOrRecordingSuccess(): void
+    {
+        [$jar, , $account] = $this->admin();
+        $accountId = $account['account_id'];
+        $accountState = fn (): ?array => $this->services->store->one(
+            'SELECT status,auth_generation FROM accounts WHERE id=?', [$accountId],
+        );
+        $before = $accountState();
+        $requestId = 'last-admin-disable';
+        $response = $this->request($jar, 'PATCH', '/admin/accounts/' . $accountId . '/status',
+            ['status' => 'disabled', 'reason' => 'Test administrator availability'], id: $requestId);
+        $after = $accountState();
+        $activeAdmins = $this->services->store->one("SELECT count(*) AS total FROM accounts WHERE role='admin' AND status='active'")['total'];
+        $afterAuth = $this->request($jar, 'GET', '/auth/me');
+        self::assertSame(409, $response->status, sprintf(
+            'Account status %s; active admins %d; generation %d → %d; existing session HTTP %d.',
+            $after['status'], $activeAdmins, $before['auth_generation'], $after['auth_generation'], $afterAuth->status,
+        ));
+        $this->assertCode('LAST_ACTIVE_ADMIN', $response);
+        self::assertSame($before, $after);
+        self::assertSame(1, $activeAdmins);
+        self::assertSame(200, $afterAuth->status);
+        self::assertSame($accountId, $afterAuth->payload['data']['account_id']);
+        self::assertSame(['revoked_at' => null], $this->services->store->one(
+            'SELECT revoked_at FROM sessions WHERE account_id=?', [$accountId],
+        ));
+        self::assertNull($this->services->store->one('SELECT result_code FROM request_dedup WHERE request_id=?', [$requestId]));
+        self::assertNull($this->services->store->one('SELECT action FROM admin_audit_logs WHERE request_id=?', [$requestId]));
+        self::assertSame(200, $this->request($jar, 'GET', '/admin/accounts')->status);
+    }
+
+    public function testLastActiveAdminMayDisableAnOrdinaryAccountAndRevokeItsSession(): void
+    {
+        [$admin] = $this->admin();
+        $invitation = $this->request($admin, 'POST', '/admin/invitations')->payload['data'];
+        $player = [];
+        $password = self::password();
+        $this->request($player, 'GET', '/auth/csrf');
+        $registration = $this->request($player, 'POST', '/registrations', [
+            'username' => 'ordinary_account', 'display_name' => 'Ordinary account', 'password' => $password,
+            'invitation_code' => $invitation['invitation_code'],
+        ]);
+        self::assertSame(201, $registration->status);
+        self::assertSame(200, $this->request($player, 'POST', '/auth/login', [
+            'username' => 'ordinary_account', 'password' => $password,
+        ])->status);
+        $accountId = $registration->payload['data']['account_id'];
+        $response = $this->request($admin, 'PATCH', '/admin/accounts/' . $accountId . '/status', [
+            'status' => 'disabled', 'reason' => 'Test ordinary account status',
+        ]);
+        self::assertSame(200, $response->status);
+        self::assertSame('disabled', $response->payload['data']['status']);
+        self::assertSame(401, $this->request($player, 'GET', '/auth/me')->status);
+        self::assertSame(200, $this->request($admin, 'GET', '/admin/accounts')->status);
     }
 
     private function newApi(string $origin, bool $loopback = false): Api

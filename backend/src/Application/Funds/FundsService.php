@@ -106,7 +106,7 @@ final class FundsService
                 return ['outcome' => $receipt['outcome'], 'amount' => 0];
             }
             $scope = [$roomId, $playerId, $operationId];
-            $previous = $this->ledger->replay('TOP_UP', $scope, ['bot_rebuy', $expectedRoomVersion]);
+            $previous = $this->ledger->replayTableMove('TOP_UP', $scope, ['bot_rebuy', $expectedRoomVersion]);
             if ($previous !== null) {
                 return $previous;
             }
@@ -345,13 +345,13 @@ final class FundsService
         ): array {
             $this->assertPermanentPlayer($playerId);
             $scope = [$roomId, $playerId, $operationId];
-            if ($type === 'TOP_UP' && !$autoRebuy && $this->rebuyDecision($roomId, $playerId, $operationId) !== null) {
-                throw new ApplicationError('IDEMPOTENCY_KEY_REUSED', 409);
-            }
             $payload = $autoRebuy ? ['bot_rebuy', $expectedRoomVersion] : [$seatNo, $amount, $expectedRoomVersion];
-            $previous = $this->ledger->replay($type, $scope, $payload);
+            $previous = $this->ledger->replayTableMove($type, $scope, $payload);
             if ($previous !== null) {
                 return $previous;
+            }
+            if (!$autoRebuy && $this->rebuyDecision($roomId, $playerId, $operationId) !== null) {
+                throw new ApplicationError('IDEMPOTENCY_KEY_REUSED', 409);
             }
             $room = $this->mutableNormalRoom($roomId, $expectedRoomVersion);
             [$minimum, , $maximum, $seatLimit] = $this->buyInBounds($room);
@@ -401,7 +401,7 @@ final class FundsService
             if ($autoRebuy) {
                 $response['outcome'] = RebuyOutcome::WalletBuyIn->value;
             }
-            return $this->ledger->record($type, $scope, $payload, $response, [
+            return $this->ledger->record($type, $scope, [$type, ...$payload], $response, [
                 Ledger::entry('wallet', $playerId, null, -$amount, $walletAfter),
                 Ledger::entry('escrow', $playerId, $roomId, $amount, $escrowAfter),
             ], $now, 'system');

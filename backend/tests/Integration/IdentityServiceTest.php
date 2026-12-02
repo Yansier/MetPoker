@@ -8,8 +8,10 @@ use MetPoker\Application\ApplicationError;
 use MetPoker\Application\Identity\Principal;
 use MetPoker\Infrastructure\Persistence\MigrationRunner;
 use MetPoker\Infrastructure\Persistence\SqliteStore;
+use MetPoker\Infrastructure\PhaseTwo\Services;
 use MetPoker\Tests\Support\IdentityClock;
 use MetPoker\Tests\Support\IdentityFixture;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 
@@ -306,8 +308,88 @@ final class IdentityServiceTest extends TestCase
         self::assertSame(1, $this->store->one('SELECT count(*) AS n FROM reset_authorizations WHERE consumed_at IS NOT NULL')['n']);
     }
 
-    /** @return list<string> */
-    private function race(string $operation, #[\SensitiveParameter] string $secret): array
+    #[DataProvider('adminDisableRaceCases')]
+    public function testIndependentProcessesKeepAnAuthorizedAdminDuringConcurrentDisables(bool $targetSelf, string $rejection): void
+    {
+        $original = $this->admin();
+        $second = $this->fixture->identity->prepareAdminAccount($original, 'other_admin', 'Other admin', 'admin')();
+        $secondRestricted = $this->fixture->auth->exchangeReset($second['reset_credential']);
+        $restricted = $this->fixture->auth->principal($secondRestricted['token']);
+        self::assertNotNull($restricted);
+        $this->fixture->auth->prepareChangePassword($restricted, null, self::password('second_admin'))();
+        $firstLogin = $this->fixture->auth->prepareLogin('root_admin', self::password('admin'), $original)();
+        $secondLogin = $this->fixture->auth->prepareLogin('other_admin', self::password('second_admin'))();
+        $tokens = [$firstLogin['token'], $secondLogin['token']];
+        $accounts = [$original->accountId, $second['account']['account_id']];
+        $results = $this->race('disable', $tokens, $targetSelf ? $accounts : array_reverse($accounts));
+        sort($results);
+
+        $active = $this->store->one("SELECT count(*) AS n FROM accounts WHERE role='admin' AND status='active'")['n'];
+        self::assertSame([$rejection, 'ok'], $results, 'Active administrators after two independent writers: ' . $active);
+        self::assertSame(1, $active);
+        self::assertSame(1, $this->store->one("SELECT count(*) AS n FROM admin_audit_logs WHERE action='account_status_changed'")['n']);
+        $remaining = array_values(array_filter(array_map($this->fixture->auth->principal(...), $tokens)));
+        self::assertCount(1, $remaining);
+        $this->fixture->auth->assertAdmin($remaining[0]);
+    }
+
+    public static function adminDisableRaceCases(): array
+    {
+        return [
+            'each attempts to disable their own account' => [true, 'LAST_ACTIVE_ADMIN'],
+            'each attempts to disable the other account' => [false, 'AUTH_REQUIRED'],
+        ];
+    }
+
+    public function testAdminCanCompleteRecoveryThroughTheExistingCliCommand(): void
+    {
+        $key = random_bytes(32);
+        $services = new Services($this->store, $key);
+        $previous = self::password('before-cli-recovery');
+        $this->assertNotEmpty($services->identity->bootstrapAdmin('cli_admin', 'CLI admin', $previous)['account_id']);
+        $priorSession = $services->auth->prepareLogin('cli_admin', $previous)();
+        $keyFile = tempnam(sys_get_temp_dir(), 'metpoker-cli-test-key-');
+        self::assertIsString($keyFile);
+        try {
+            self::assertSame(64, file_put_contents($keyFile, bin2hex($key)));
+            chmod($keyFile, 0600);
+            $process = proc_open(
+                [PHP_BINARY, dirname(__DIR__, 2) . '/bin/metpoker.php', 'admin:recover', 'cli_admin', 'Fixture recovery'],
+                [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']],
+                $pipes,
+                env_vars: [...getenv(), 'METPOKER_DB' => $this->path, 'METPOKER_KEY_FILE' => $keyFile, 'METPOKER_KEY_ID' => 'fixture'],
+                options: ['bypass_shell' => true],
+            );
+            self::assertIsResource($process);
+            try {
+                $output = stream_get_contents($pipes[1]);
+                $errors = stream_get_contents($pipes[2]);
+            } finally {
+                foreach ($pipes as $pipe) {
+                    fclose($pipe);
+                }
+                $exit = proc_close($process);
+            }
+            self::assertSame(0, $exit, (string) $errors);
+            $result = json_decode($output, true, 16, JSON_THROW_ON_ERROR);
+            self::assertIsString($result['reset_credential']);
+            self::assertNull($services->auth->principal($priorSession['token']));
+            $receipt = $services->auth->exchangeReset($result['reset_credential']);
+            $limited = $services->auth->principal($receipt['token']);
+            self::assertSame('restricted', $limited?->kind);
+            $replacement = self::password('after-cli-recovery');
+            $services->auth->prepareChangePassword($limited, null, $replacement)();
+            $fresh = $services->auth->prepareLogin('cli_admin', $replacement)();
+            $operator = $services->auth->principal($fresh['token']);
+            self::assertSame('authenticated', $operator?->kind);
+            $services->auth->assertAdmin($operator);
+        } finally {
+            unlink($keyFile);
+        }
+    }
+
+    /** @param string|list<string> $secret @param list<string> $targets @return list<string> */
+    private function race(string $operation, #[\SensitiveParameter] string|array $secret, array $targets = []): array
     {
         $children = [];
         try {
@@ -319,7 +401,8 @@ final class IdentityServiceTest extends TestCase
                 $children[] = [$process, $pipes];
                 fwrite($pipes[0], json_encode([
                     'path' => $this->path, 'time' => $this->clock->now(), 'operation' => $operation,
-                    'username' => 'race_' . $worker, 'password' => self::password('worker' . $worker), 'secret' => $secret,
+                    'username' => 'race_' . $worker, 'password' => self::password('worker' . $worker),
+                    'secret' => is_array($secret) ? $secret[$worker] : $secret, 'target' => $targets[$worker] ?? null,
                 ], JSON_THROW_ON_ERROR) . PHP_EOL);
                 fflush($pipes[0]);
             }

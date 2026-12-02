@@ -118,6 +118,9 @@ final class Api
             $csrfName = $route->scope === 'preauth' ? Endpoints::PREAUTH_CSRF : Endpoints::CSRF;
             $this->auth->assertCsrf($who, $request->cookie($csrfName) ?? '', $request->header('x-csrf-token') ?? '');
         }
+        if ($route->name === 'create_guest' && $current?->kind === 'authenticated') {
+            throw new ApplicationError('ACTIVE_PLAYER_SESSION', 409);
+        }
         if ($route->name === 'revoke_session') {
             $this->auth->assertOwnSession($who, $route->resource ?? '');
         }
@@ -198,6 +201,8 @@ final class Api
             'FORBIDDEN', 'ORIGIN_NOT_ALLOWED', 'CSRF_INVALID' => '请求未获授权。',
             'PASSWORD_CHANGE_REQUIRED' => '需要先更新密码。',
             'REAUTHENTICATION_REQUIRED' => '请重新验证密码。',
+            'ACTIVE_PLAYER_SESSION' => '当前已登录，请先退出后再创建游客会话。',
+            'LAST_ACTIVE_ADMIN' => '必须保留至少一个活跃管理员。',
             'RESOURCE_NOT_FOUND', 'NOT_FOUND' => '未找到该资源。',
             'IDEMPOTENCY_KEY_REUSED' => '请求标识已用于不同的请求。',
             'RATE_LIMITED' => '请求过于频繁，请稍后重试。',

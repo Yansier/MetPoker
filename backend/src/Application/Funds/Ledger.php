@@ -19,14 +19,40 @@ final class Ledger
 
     public function replay(string $type, array $scope, array $payload): ?array
     {
-        $previous = $this->store->one(
+        $previous = $this->find($type, $scope);
+        return $previous === null ? null : self::replayReceipt($previous, $type, $payload);
+    }
+
+    /** Both keys reserve the same table-move scope under the caller's write transaction. */
+    public function replayTableMove(string $type, array $scope, array $payload): ?array
+    {
+        $previous = $this->find($type, $scope);
+        if ($previous !== null) {
+            // Some v3 databases may have both types. Preserve each exact historical receipt.
+            return self::replayReceipt($previous, $type, [$type, ...$payload], $payload);
+        }
+        $otherType = match ($type) {
+            'BUY_IN' => 'TOP_UP',
+            'TOP_UP' => 'BUY_IN',
+        };
+        if ($this->find($otherType, $scope) !== null) {
+            throw new ApplicationError('IDEMPOTENCY_KEY_REUSED', 409);
+        }
+        return null;
+    }
+
+    private function find(string $type, array $scope): ?array
+    {
+        return $this->store->one(
             'SELECT business_type, fingerprint, response_json FROM ledger_transactions WHERE business_key = :key',
             ['key' => self::key($type, $scope)],
         );
-        if ($previous === null) {
-            return null;
-        }
-        if ($previous['business_type'] !== $type || !hash_equals($previous['fingerprint'], self::hash($payload))) {
+    }
+
+    private static function replayReceipt(array $previous, string $type, array $payload, ?array $legacyPayload = null): array
+    {
+        if ($previous['business_type'] !== $type || (!hash_equals($previous['fingerprint'], self::hash($payload))
+            && ($legacyPayload === null || !hash_equals($previous['fingerprint'], self::hash($legacyPayload))))) {
             throw new ApplicationError('IDEMPOTENCY_KEY_REUSED', 409);
         }
         return json_decode($previous['response_json'], true, flags: JSON_THROW_ON_ERROR);
