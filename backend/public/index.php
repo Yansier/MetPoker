@@ -8,6 +8,9 @@ use MetPoker\Http\Api;
 use MetPoker\Http\Endpoints;
 use MetPoker\Http\Request;
 use MetPoker\Infrastructure\PhaseTwo\Services;
+use MetPoker\Infrastructure\Realtime\BridgeClient;
+use MetPoker\Infrastructure\Realtime\BridgeCodec;
+use MetPoker\Infrastructure\Realtime\RealtimeConfig;
 
 ini_set('display_errors', '0');
 require dirname(__DIR__) . '/vendor/autoload.php';
@@ -30,6 +33,7 @@ try {
         $services->audit,
         getenv('METPOKER_ORIGIN') ?: '',
         $loopback,
+        new BridgeClient(RealtimeConfig::bridgeAddress(), new BridgeCodec($services->bridgeKey)),
     );
     $response = $api->handle($request);
 } catch (ApplicationError $error) {

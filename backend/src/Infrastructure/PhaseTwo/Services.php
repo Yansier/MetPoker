@@ -36,6 +36,7 @@ final class Services
     public readonly BotAdminService $bots;
     public readonly BackupService $backups;
     public readonly string $requestKey;
+    public readonly string $bridgeKey;
 
     public function __construct(
         public readonly SqliteStore $store,
@@ -50,6 +51,7 @@ final class Services
         $this->audit = new Audit($store, $clock, $ids);
         $this->migrations = new MigrationRunner($store, self::migrationDirectory(), $clock);
         $this->requestKey = self::derive($masterKey, 'request-fingerprint');
+        $this->bridgeKey = self::derive($masterKey, 'realtime-bridge');
         $this->security = new Security(self::derive($masterKey, 'identity'), new SecureSecretSource());
         $this->rateLimiter = new RateLimiter($store, $clock, $this->security);
         $this->funds = new FundsService($store, $ids, $this->audit);
@@ -65,13 +67,13 @@ final class Services
         );
     }
 
-    public static function fromEnvironment(bool $createDatabase = false): self
+    public static function fromEnvironment(bool $createDatabase = false, bool $realtime = false): self
     {
         $path = RuntimePaths::outsidePublic(self::requiredEnv('METPOKER_DB'));
         $keyFile = RuntimePaths::outsidePublic(self::requiredEnv('METPOKER_KEY_FILE'));
         $masterKey = self::readKey($keyFile);
         try {
-            return new self(SqliteStore::open($path, $createDatabase), $masterKey, keyId: getenv('METPOKER_KEY_ID') ?: 'v1');
+            return new self(SqliteStore::open($path, $createDatabase, $realtime), $masterKey, keyId: getenv('METPOKER_KEY_ID') ?: 'v1');
         } finally {
             sodium_memzero($masterKey);
         }

@@ -16,24 +16,29 @@ final class SqliteStore implements Store
     private const WRITE_BUDGET_MS = 9_800;
     private int $depth = 0;
     private ?int $deadline = null;
-    private int $busyTimeout = self::BUSY_TIMEOUT_MS;
+    private int $busyTimeout;
 
-    private function __construct(private ?PDO $pdo, public readonly string $path, public readonly bool $ownedTestFile)
-    {
+    private function __construct(
+        private ?PDO $pdo,
+        public readonly string $path,
+        public readonly bool $ownedTestFile,
+        private readonly bool $realtime,
+    ) {
+        $this->busyTimeout = $realtime ? 5 : self::BUSY_TIMEOUT_MS;
     }
 
-    public static function open(string $path, bool $create = false): self
+    public static function open(string $path, bool $create = false, bool $realtime = false): self
     {
-        return self::connect($path, $create, false);
+        return self::connect($path, $create, false, $realtime);
     }
 
     public static function temporary(string $directory): self
     {
         $path = rtrim($directory, '/\\') . DIRECTORY_SEPARATOR . 'metpoker-test-' . bin2hex(random_bytes(16)) . '.sqlite';
-        return self::connect($path, true, true);
+        return self::connect($path, true, true, false);
     }
 
-    private static function connect(string $path, bool $create, bool $ownedTestFile): self
+    private static function connect(string $path, bool $create, bool $ownedTestFile, bool $realtime): self
     {
         if (PHP_INT_SIZE !== 8 || $path === '' || str_contains($path, "\0")) {
             throw new \InvalidArgumentException('A valid SQLite path and a 64-bit PHP runtime are required.');
@@ -54,13 +59,13 @@ final class SqliteStore implements Store
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
             PDO::ATTR_STRINGIFY_FETCHES => false,
         ]);
-        $pdo->exec('PRAGMA busy_timeout=5000');
+        $pdo->exec('PRAGMA busy_timeout=' . ($realtime ? 5 : self::BUSY_TIMEOUT_MS));
         $pdo->exec('PRAGMA foreign_keys=ON');
         $pdo->exec('PRAGMA synchronous=FULL');
         if ((int) $pdo->query('PRAGMA foreign_keys')->fetchColumn() !== 1) {
             throw new \RuntimeException('SQLite foreign key enforcement is required.');
         }
-        $store = new self($pdo, $path, $ownedTestFile);
+        $store = new self($pdo, $path, $ownedTestFile, $realtime);
         if ($path !== ':memory:' && $store->one("SELECT name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1") === null
             && $store->one('PRAGMA application_id')['application_id'] === 0) {
             $store->enableWal();
@@ -128,7 +133,7 @@ final class SqliteStore implements Store
             return $this->savepoint($work);
         }
 
-        $this->deadline = hrtime(true) + self::WRITE_BUDGET_MS * 1_000_000;
+        $this->deadline = hrtime(true) + ($this->realtime ? 100 : self::WRITE_BUDGET_MS) * 1_000_000;
         try {
             while (true) {
                 try {
@@ -144,7 +149,7 @@ final class SqliteStore implements Store
                     if (!$error instanceof PDOException || !self::isBusy($error)) {
                         throw $error;
                     }
-                    if (hrtime(true) >= $this->deadline) {
+                    if ($this->realtime || hrtime(true) >= $this->deadline) {
                         throw new ApplicationError('DATABASE_BUSY', 503, ['retry_after' => 1]);
                     }
                     $remainingUs = intdiv($this->deadline - hrtime(true), 1_000);
@@ -157,7 +162,7 @@ final class SqliteStore implements Store
             }
         } finally {
             $this->deadline = null;
-            $this->setBusyTimeout(self::BUSY_TIMEOUT_MS);
+            $this->setBusyTimeout($this->realtime ? 5 : self::BUSY_TIMEOUT_MS);
         }
     }
 
@@ -205,7 +210,7 @@ final class SqliteStore implements Store
         if ($ms <= 0) {
             throw new ApplicationError('DATABASE_BUSY', 503, ['retry_after' => 1]);
         }
-        $this->setBusyTimeout(min(self::BUSY_TIMEOUT_MS, $ms));
+        $this->setBusyTimeout(min($this->realtime ? 5 : self::BUSY_TIMEOUT_MS, $ms));
     }
 
     private function setBusyTimeout(int $timeout): void

@@ -108,7 +108,7 @@ final class BotAdminService
         ];
     }
 
-    /** Trusted hand boundary only. The real scheduler belongs to Phase 2B. */
+    /** Trusted hand boundary only. */
     public function activatePending(string $id): array
     {
         return $this->store->write(function () use ($id): array {
@@ -226,8 +226,11 @@ final class BotAdminService
     private function hasStartedHand(string $id): bool
     {
         return $this->store->one(
-            "SELECT 1 FROM room_seats s JOIN hands h ON h.room_id=s.room_id
-             WHERE s.player_id=? AND s.status IN ('occupied','pending_leave') AND h.status='STARTED' LIMIT 1",
+            "SELECT 1 FROM room_seats s JOIN rooms r ON r.id=s.room_id
+             WHERE s.player_id=? AND s.status IN ('occupied','pending_leave')
+               AND ((r.type='practice' AND r.status='active') OR EXISTS (
+                   SELECT 1 FROM hands h WHERE h.room_id=r.id AND h.status='STARTED'
+               )) LIMIT 1",
             [$id],
         ) !== null;
     }

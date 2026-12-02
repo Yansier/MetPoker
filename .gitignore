@@ -31,6 +31,8 @@ var/
 *.sqlite3-journal
 *.backup
 *.mpbk
+*.authority.lock
+*.realtime.pid
 .metpoker-backup-*/
 *.bak
 *.log

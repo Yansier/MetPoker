@@ -8,6 +8,7 @@ use MetPoker\Infrastructure\Persistence\SqliteStore;
 use MetPoker\Infrastructure\PhaseTwo\RuntimePaths;
 use MetPoker\Infrastructure\PhaseTwo\Services;
 use MetPoker\Infrastructure\PhaseTwo\SystemClock;
+use MetPoker\Infrastructure\Realtime\AuthorityLock;
 
 if (PHP_SAPI !== 'cli') {
     http_response_code(404);
@@ -88,6 +89,8 @@ try {
 
 function runDatabaseCommand(string $command, array $args): array
 {
+    $authorityLock = in_array($command, ['db:migrate', 'hand:void'], true)
+        ? AuthorityLock::acquire(Services::requiredEnv('METPOKER_DB')) : null;
     $services = Services::fromEnvironment($command === 'db:migrate');
     if ($command === 'db:status') {
         return $services->migrations->status();

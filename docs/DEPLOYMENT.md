@@ -2,6 +2,8 @@
 
 本文记录 Phase 2A 本地运行和运维命令。Ubuntu 生产拓扑、实时服务及上线步骤仍为部署规划。
 
+Phase 2B 的 Workerman 运行、桥接、WSS 选项和安全停机命令见 [实时运行说明](REALTIME.md)。HTTP 与客户端 WS 测试只绑定 localhost。Ubuntu/PHP-FPM、Nginx 实际部署和公网容量仍待环境验收。
+
 ## 1. Windows 开发环境
 
 Phase 2A 需要 64 位 PHP 8.2+、Composer 2、PHPUnit 所需扩展，以及 PDO、pdo_sqlite、sqlite3、mbstring、openssl、sodium。SQLite 需支持 `STRICT` 表，版本至少为 3.37。实际运行版本和未覆盖环境见本阶段报告。真实 PHP 8.2 运行验收须在部署前完成。Node/npm 留待前端阶段。

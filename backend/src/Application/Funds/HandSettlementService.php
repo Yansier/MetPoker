@@ -14,6 +14,7 @@ use MetPoker\Domain\Poker\Exception\InvariantViolation;
 use MetPoker\Domain\Poker\Game\EndReason;
 use MetPoker\Domain\Poker\Game\HandPhase;
 use MetPoker\Domain\Poker\Game\PokerHand;
+use MetPoker\Domain\Poker\HandEvaluation\HandCategory;
 use MetPoker\Domain\Poker\HandEvaluation\HandEvaluator;
 use MetPoker\Domain\Poker\Pot\ContributionLayer;
 use MetPoker\Domain\Poker\Settlement\PlayerSettlement;
@@ -29,7 +30,7 @@ final class HandSettlementService
         private readonly FundsService $funds,
         private readonly HoleCardsCipher $cipher,
         private readonly Audit $audit,
-        Ids $ids,
+        private readonly Ids $ids,
         private readonly HandEvaluator $evaluator = new HandEvaluator(),
     ) {
         $this->ledger = new Ledger($store, $ids);
@@ -113,16 +114,41 @@ final class HandSettlementService
 
     public function settle(string $roomId, PokerHand $hand, string $settlementKey, int $now): array
     {
+        return ($this->prepareSettlement($roomId, $hand, $settlementKey, $now))();
+    }
+
+    /** Prepare awards, ciphertext and the transaction ID once, outside the retryable write. */
+    public function prepareSettlement(
+        string $roomId, PokerHand $hand, string $settlementKey, int $now, bool $advanceRoomVersion = true,
+    ): \Closure
+    {
         $result = $hand->settlement();
         if ($result === null || $hand->phase() !== HandPhase::Settled || $result->handId !== $hand->handId()
             || $settlementKey === '' || strlen($settlementKey) > 200 || preg_match('//u', $settlementKey) !== 1
             || preg_match('/[\x00-\x1F\x7F]/', $settlementKey) === 1) {
             throw new ApplicationError('RULE_VIOLATION', 422);
         }
-        return $this->store->write(function () use ($roomId, $hand, $result, $settlementKey, $now): array {
+        $opening = $this->openingFromHand($hand);
+        $roles = [];
+        foreach ($opening as $participant) {
+            $player = $participant['player_id'];
+            $row = $this->store->one('SELECT kind FROM players WHERE id=?', [$player]);
+            if ($row === null) {
+                throw new InvariantViolation('An engine participant has no persisted player.');
+            }
+            $roles[$player] = $row['kind'];
+        }
+        $data = $this->settlementData($hand, $result, $opening, $roles);
+        $privateRows = [];
+        foreach ($data['private'] as $player => $cards) {
+            $privateRows[$player] = $this->cipher->encrypt($result->handId, (string) $player, $cards);
+        }
+        $transactionId = $this->ids->newId('txn');
+        return fn (): array => $this->store->write(function () use (
+            $roomId, $hand, $result, $settlementKey, $now, $opening, $roles, $data, $privateRows, $transactionId, $advanceRoomVersion,
+        ): array {
             $state = $this->handState($roomId, $result->handId);
             $checkpoint = $this->validatedCheckpoint($state);
-            $opening = $this->openingFromHand($hand);
             $config = self::decode($state['config_snapshot']);
             if ($state['status'] === 'VOIDED' || $opening !== $checkpoint
                 || $hand->buttonSeat() !== $state['button_seat'] || $hand->blinds() !== $config['blinds']) {
@@ -137,7 +163,16 @@ final class HandSettlementService
                 throw new ApplicationError('IDEMPOTENCY_KEY_REUSED', 409);
             }
 
-            $data = $this->settlementData($hand, $result, $checkpoint);
+            $persistedRoles = [];
+            foreach ($this->store->all(
+                'SELECT p.id,p.kind FROM players p JOIN hand_participants hp ON hp.player_id=p.id WHERE hp.hand_id=:hand',
+                ['hand' => $result->handId],
+            ) as $row) {
+                $persistedRoles[$row['id']] = $row['kind'];
+            }
+            if ($persistedRoles != $roles) {
+                throw new InvariantViolation('Prepared roles differ from the persisted hand participants.');
+            }
             $fingerprintKey = $prior['fingerprint_key_id'] ?? $this->cipher->keyId;
             $fingerprint = $this->cipher->settlementFingerprint($fingerprintKey, [
                 $roomId, $result->handId, $result->endReason->value, $result->board,
@@ -154,10 +189,10 @@ final class HandSettlementService
                 throw new ApplicationError('ROOM_STATE_CONFLICT', 409);
             }
             $this->normalRoom($roomId);
-            $entries = $this->applySettlement($roomId, $result, $data, $now);
+            $entries = $this->applySettlement($roomId, $result, $data, $privateRows, $now, $advanceRoomVersion);
             $receipt = $this->ledger->record(
                 'HAND_SETTLEMENT', [$result->handId], [$settlementKey, $fingerprint],
-                ['hand_id' => $result->handId, 'status' => 'SETTLED'], $entries, $now, 'system',
+                ['hand_id' => $result->handId, 'status' => 'SETTLED'], $entries, $now, 'system', transactionId: $transactionId,
             );
             $this->store->execute(
                 'INSERT INTO hand_settlements(hand_id,settlement_key,fingerprint,fingerprint_key_id,transaction_id,
@@ -205,7 +240,9 @@ final class HandSettlementService
         });
     }
 
-    private function applySettlement(string $room, SettlementResult $result, array $data, int $now): array
+    private function applySettlement(
+        string $room, SettlementResult $result, array $data, array $privateRows, int $now, bool $advanceRoomVersion,
+    ): array
     {
         $hand = $result->handId;
         $entries = [];
@@ -267,14 +304,15 @@ final class HandSettlementService
                 ['hand' => $hand, 'player' => (string) $player, 'cards' => Ledger::json($cards)],
             );
         }
-        foreach ($data['private'] as $player => $cards) {
+        foreach ($privateRows as $player => $encrypted) {
             $this->store->execute(
                 'INSERT INTO private_hole_cards_encrypted(hand_id,player_id,key_id,nonce,ciphertext)
                  VALUES (:hand,:player,:key_id,:nonce,:ciphertext)',
-                ['hand' => $hand, 'player' => (string) $player, ...$this->cipher->encrypt($hand, (string) $player, $cards)],
+                ['hand' => $hand, 'player' => (string) $player, ...$encrypted],
             );
         }
-        $this->store->execute("UPDATE rooms SET status='between_hands',version=version+1 WHERE id=:room", ['room' => $room]);
+        $this->store->execute("UPDATE rooms SET status='between_hands',version=version+:advance WHERE id=:room",
+            ['advance' => (int) $advanceRoomVersion, 'room' => $room]);
         return $entries;
     }
 
@@ -303,15 +341,8 @@ final class HandSettlementService
         }
     }
 
-    private function settlementData(PokerHand $hand, SettlementResult $result, array $checkpoint): array
+    private function settlementData(PokerHand $hand, SettlementResult $result, array $checkpoint, array $roles): array
     {
-        $roles = [];
-        foreach ($this->store->all(
-            'SELECT p.id,p.kind FROM players p JOIN hand_participants hp ON hp.player_id=p.id WHERE hp.hand_id=:hand',
-            ['hand' => $result->handId],
-        ) as $row) {
-            $roles[$row['id']] = $row['kind'];
-        }
         if (count($roles) !== count($checkpoint) || count($result->players) !== count($checkpoint)) {
             throw new InvariantViolation('Engine and persisted participant counts differ.');
         }
@@ -345,9 +376,17 @@ final class HandSettlementService
             }
             if ($showdown && isset($result->revealedHoleCards[$player])) {
                 $rank = $this->evaluator->evaluate([...$board, ...array_map(Card::fromString(...), $cards)]);
-                $categories[$player] = $rank->isRoyalFlush() ? 'royal_flush' : strtolower(
-                    preg_replace('/(?<=[a-z0-9])(?=[A-Z])/', '_', $rank->category->name),
-                );
+                $categories[$player] = $rank->isRoyalFlush() ? 'royal_flush' : match ($rank->category) {
+                    HandCategory::HighCard => 'high_card',
+                    HandCategory::OnePair => 'one_pair',
+                    HandCategory::TwoPair => 'two_pair',
+                    HandCategory::ThreeOfAKind => 'three_of_a_kind',
+                    HandCategory::Straight => 'straight',
+                    HandCategory::Flush => 'flush',
+                    HandCategory::FullHouse => 'full_house',
+                    HandCategory::FourOfAKind => 'four_of_a_kind',
+                    HandCategory::StraightFlush => 'straight_flush',
+                };
             }
         }
         if ($openingTotal !== $finalTotal || $netTotal !== $awardTotal

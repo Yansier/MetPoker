@@ -10,6 +10,7 @@ use MetPoker\Application\Identity\Principal;
 use MetPoker\Application\Identity\RateLimiter;
 use MetPoker\Application\Persistence\Audit;
 use MetPoker\Application\Persistence\RequestDedup;
+use MetPoker\Infrastructure\Realtime\BridgeClient;
 
 final class Api
 {
@@ -23,6 +24,7 @@ final class Api
         private readonly Audit $audit,
         private readonly string $origin,
         private readonly bool $testingLoopback = false,
+        private readonly ?BridgeClient $rooms = null,
     ) {
         $parts = parse_url($origin);
         if ($parts === false || !isset($parts['scheme'], $parts['host']) || isset($parts['path'])
@@ -42,6 +44,9 @@ final class Api
             $requestId = $request->requestId($write);
             $this->transport($request, $write);
             [$path, $queryString] = $request->target();
+            if ($this->rooms !== null && ($room = RoomRoute::match($request->method, $path)) !== null) {
+                return $this->room($room, $request, $queryString, $write, $requestId);
+            }
             $route = Route::match($request->method, $path);
             [$who, $current] = $this->authorize($request, $route, $write);
             $query = $route->query($queryString);
@@ -67,6 +72,31 @@ final class Api
         } catch (\Throwable) {
             return self::failure(new ApplicationError('INTERNAL_ERROR', 500), $requestId);
         }
+    }
+
+    private function room(RoomRoute $route, Request $request, string $query, bool $write, string $requestId): Response
+    {
+        $session = $request->cookie(Endpoints::SESSION);
+        $guest = $request->cookie(Endpoints::GUEST);
+        $actor = $this->auth->principal($session, $guest, touchSession: false)
+            ?? throw new ApplicationError('AUTH_REQUIRED', 401);
+        if ($actor->kind === 'restricted') {
+            throw new ApplicationError('PASSWORD_CHANGE_REQUIRED', 403);
+        }
+        if ($route->admin) {
+            $this->auth->assertAdmin($actor);
+        }
+        if ($write) {
+            $this->auth->assertCsrf($actor, $request->cookie(Endpoints::CSRF) ?? '', $request->header('x-csrf-token') ?? '');
+        }
+        if ($query !== '') {
+            throw new ApplicationError('VALIDATION_ERROR');
+        }
+        $fields = $route->fields($request->json());
+        $credential = ($actor->kind === 'guest' ? $guest : $session) ?? throw new ApplicationError('AUTH_REQUIRED', 401);
+        // The worker must be free to take its own write lock when it receives the command.
+        $data = $this->rooms->call($actor, $credential, $route->type, $route->id, $fields, $requestId);
+        return new Response($route->status, ['data' => self::utcFields($data), 'meta' => ['request_id' => $requestId]]);
     }
 
     private function transport(Request $request, bool $write): void

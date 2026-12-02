@@ -59,12 +59,22 @@ final class BackupService
             $this->transfer($backup, $raw, $this->decrypt(...));
             $snapshot = SqliteStore::open($raw);
             try {
+                $runner = new MigrationRunner($snapshot, $this->migrations, $this->clock);
+                $versions = $runner->status();
+                if (array_column($versions, 'applied') === [true, true, true, false]
+                    && $versions[3]['name'] === 'realtime') {
+                    $this->verify($snapshot, verifySchema: false);
+                    $runner->migrate();
+                }
                 $this->verify($snapshot);
                 $snapshot->write(function () use ($snapshot): void {
                     $now = $this->clock->now();
                     $snapshot->execute('UPDATE accounts SET auth_generation=auth_generation+1');
                     foreach (['sessions', 'reset_credentials', 'reset_authorizations', 'preauth_sessions', 'guest_sessions', 'invitations'] as $table) {
                         $snapshot->execute("UPDATE {$table} SET revoked_at=? WHERE revoked_at IS NULL", [$now]);
+                    }
+                    if ($snapshot->one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ws_tickets'") !== null) {
+                        $snapshot->execute('DELETE FROM ws_tickets');
                     }
                     (new Audit($snapshot, $this->clock, $this->ids))->record('cli', null, 'database.restored', 'database', null);
                 });
@@ -90,9 +100,11 @@ final class BackupService
         });
     }
 
-    private function verify(SqliteStore $database): array
+    private function verify(SqliteStore $database, bool $verifySchema = true): array
     {
-        (new MigrationRunner($database, $this->migrations, $this->clock))->verify();
+        if ($verifySchema) {
+            (new MigrationRunner($database, $this->migrations, $this->clock))->verify();
+        }
         if ($database->all('PRAGMA integrity_check') !== [['integrity_check' => 'ok']]
             || $database->all('PRAGMA foreign_key_check') !== []) {
             throw new \RuntimeException('SQLite integrity or foreign key verification failed.');

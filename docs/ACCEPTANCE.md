@@ -74,6 +74,8 @@ Phase 1C.1 验证单挑河牌私有皇家同花顺、公牌皇家同花顺和平
 
 ### Phase 2B 房间编排验收
 
+`composer test:realtime` 运行磁盘 SQLite、可控计时和真实通信。`composer test:realtime-faults` 终止实际服务进程并重启，验证提交前后与返还中途的恢复窗口。`composer realtime:load` 运行预先记录的 20 个 WS 客户端负载档。实测证据与剩余验收范围见 [Phase 2B 报告](reviews/PHASE_2B_REPORT.md)。
+
 - Bot Player 无 Account/session，真人 token 不能声明或接管 bot player_id。
 - 游客可创建/管理练习房、入座、补临时筹码、行动、单真人暂停/恢复和离桌；普通房拒绝游客，旁观者不能因成员身份暂停/行动；练习操作后 wallets/正式 ledger/stats 零变化。
 - 管理员旁观与普通旁观快照字段一致；历史也不能看到 muck 牌。

@@ -45,7 +45,7 @@ P 会话绝对有效 7 天、空闲有效 24 小时；预认证有效 1 小时�
 
 ## 4. 房间与牌桌接口
 
-本节为 Phase 2B 接入契约。Phase 2A 不注册房间、筹码或 WS 票据操作。
+房间请求经 HTTP 校验后转给同一权威进程处理。等待桥接响应时 HTTP 不持有 SQLite 写事务。房间命令按 `(principal_id, request_id)` 与其他 HTTP 请求共同查重，房间回执保留到关闭后至少 24 小时。身份和管理请求仍为 24 小时，资金业务键永久保留。
 
 | 方法与路径 | 权限 | 说明 |
 |---|---|---|
@@ -53,7 +53,7 @@ P 会话绝对有效 7 天、空闲有效 24 小时；预认证有效 1 小时�
 | `GET /rooms/{id}` | P/G 且有邀请/密码权限 | 返回不含私牌的房间概要 |
 | `PATCH /rooms/{id}` | O | 更新配置；响应标注 `effective_immediately` 或 `effective_next_hand` |
 | `POST /rooms/{id}/join` | P/G | 加入成员/旁观；普通房拒绝 G |
-| `POST /rooms/{id}/seats/{seat}/requests` | P/G 且非旁观授权 | G 仅练习房；请求入座/临时栈，手牌中 queued |
+| `POST /rooms/{id}/seats/{seat}/requests` | 具备入座资格的房间成员 P/G | 有访问权限的旁观者可申请入座。G 仅限练习房。手牌中排队 |
 | `DELETE /rooms/{id}/seats/{seat}` | Self 或 O 管理他人 | 请求离桌/踢出；公平相关操作延迟到手末 |
 | `POST /rooms/{id}/bots` | O | 添加启用机器人，手牌边界生效 |
 | `DELETE /rooms/{id}/bots/{player_id}` | O | 移除机器人，手牌边界生效 |
@@ -61,7 +61,8 @@ P 会话绝对有效 7 天、空闲有效 24 小时；预认证有效 1 小时�
 | `POST /rooms/{id}/pause` | 当前唯一在座真人 P/G | 即时冻结当前手；旁观/未入座 owner 无权，房主暂停下一手使用配置命令 |
 | `POST /rooms/{id}/resume` | 发起/恢复该单真人暂停的在座 P/G | 恢复当前手；旁观者无权 |
 | `POST /rooms/{id}/close` | O/A | 正常关闭排队到当前手安全结算后；仅系统故障恢复能受审计作废，不得用关房撤销亏损 |
-| `POST /rooms/{id}/ws-tickets` | P/G 且有房间资源授权 | U/旁观越权请求拒绝；返回 30 秒一次性、绑定 room/principal 的票据 |
+| `POST /rooms/{id}/ws-tickets` | P/G 且有房间资源授权 | 旁观权限可签发仅对应旁观投影的票据。返回最长 30 秒、绑定房间、主体及原会话的一次性票据 |
+| `POST /rooms/{id}/ready` | 在座 P/G | 提交 `ready`。取消准备影响下一手，与 WS `room.ready` 共用查重 |
 
 实时动作不走 HTTP，统一使用 WS。房间密码只在 join 时验证，存储安全哈希，任何响应不返回密码/哈希。
 
@@ -93,8 +94,8 @@ P 会话绝对有效 7 天、空闲有效 24 小时；预认证有效 1 小时�
 | `POST /admin/wallet-adjustments` | player_id、amount（正/负）、reason；只改钱包、不可改 escrow |
 | `GET /admin/ledger-transactions` | 按 player/type/time 查询正式流水 |
 | `GET /admin/player-stats` | 真人/机器人正式统计 |
-| `GET /admin/rooms` | Phase 2B 接入活跃房和在线成员只读投影 |
-| `POST /admin/rooms/{id}/close` | Phase 2B 接入异常关闭编排 |
+| `GET /admin/rooms` | 经权威进程提供活跃房与在线人数只读投影 |
+| `POST /admin/rooms/{id}/close` | 提交受审计的安全关闭请求，已有手牌继续结算 |
 | `GET/PATCH /admin/settings` | 白名单为 `registration_open`、`guests_enabled`、`initial_chips` |
 | `GET /admin/audit-logs` | 只读管理员审计 |
 

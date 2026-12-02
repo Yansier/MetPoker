@@ -48,7 +48,7 @@ final class PokerHand
         private readonly int $buttonSeat,
         private readonly int $smallBlind,
         private readonly int $bigBlind,
-        private readonly Deck $deck,
+        private Deck $deck,
         private readonly SettlementService $settlementService,
     ) {
         $this->validateSetup($seats);
@@ -58,6 +58,14 @@ final class PokerHand
             $this->playerIdBySeat[$seat->seatNumber] = $seat->playerId;
         }
         ksort($this->playerIdBySeat, SORT_NUMERIC);
+    }
+
+    public function __clone(): void
+    {
+        $this->deck = clone $this->deck;
+        foreach ($this->players as $id => $state) {
+            $this->players[$id] = clone $state;
+        }
     }
 
     /** @param list<Seat> $seats */

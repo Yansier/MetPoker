@@ -29,16 +29,18 @@ Admin Web ─ HTTPS ─> Admin API ────┘         │           ▲
 - `backend/public/index.php` 从服务端配置装配应用服务，校验迁移版本，再由 HTTP 路由验证 Cookie 主体、Origin、CSRF、字段与权限。登录前由预认证 Cookie 建立独立主体。一次性重置凭证交易只生成受限会话。受限会话适用认证状态、改密和退出三项权限。
 - 修改用例通过 `Store::write()` 进入短写事务。请求指纹使用带密钥摘要，重放在锁内复核当前权限。普通结果缓存安全投影，秘密签发只缓存完成状态。正式资金流水、结算、返还与初始化使用独立的业务键。
 - 应用层先生成凭证、身份或资金操作需要的数据，再以 SQLite 约束和版本检查原子提交。注册同时消费邀请码、创建 Account/Human Player、初始化 wallet、流水和战绩。密码哈希工作安排在写锁前，写入时复核账号代际。
-- 手牌持久化由服务端应用服务接收引擎结算结果。检查点、托管、流水、结果和统计通过真实数据库测试验证。当前 HTTP 路由没有活跃房间、座位或客户端结算写入入口。
+- 手牌持久化由服务端应用服务接收引擎结算结果。检查点、托管、流水、结果和统计通过真实数据库测试验证。Phase 2A 的独立 HTTP 入口只处理身份与后台用例。
 - `backend/bin/metpoker.php` 提供迁移、首管理员与恢复、机器人初始化、手牌作废、核账和加密备份。HTTP 启动只检查迁移。隔离恢复到新文件后验证账目和外键，撤销旧认证，并保留资金幂等屏障。
 
 ## 3. 权威牌局运行模型
 
-本节描述 Phase 2B 预定接入的实时编排。Phase 2A 提供持久化和恢复用例。
+Phase 2B 使用独立 HTTP 入口和一个 Workerman 权威进程。权威进程加锁并恢复后，在同一 PID 绑定 WebSocket 与加密 loopback 桥接。HTTP 先完成入口校验，离开数据库写事务后请求工作进程。只有权威进程处理活跃房间、牌桌和定时命令。
 
 每个房间有一个逻辑邮箱/命令队列；Workerman 单进程事件循环中同一房间一次只处理一个命令，不跨回调共享可变操作。不同房间可交错执行。首版若采用多个 worker，房间必须固定路由到唯一权威 worker；在实现并验证路由前，游戏 worker 数固定为 1。
 
 所有影响活跃房间、座位或桌上筹码的 HTTP 与 WS 写操作都转换为命令并进入该房间的同一权威邮箱；HTTP 进程不能绕过邮箱直接改表。处理流程：验证服务端绑定的 principal → 检查 `(principal_id, request_id)`、hand/turn 身份和普通版本条件 → 加载房间状态 → 调用领域命令 → 原子持久化必要账目/事件 → 增加版本 → 按身份生成投影 → 广播。提交失败不改变内存权威状态。
+
+行动在复制玩家状态及牌堆游标的候选手牌执行。终局的加密、准备事务 ID 等工作在 SQLite 写锁前完成。提交成功后安装候选并更新任务。数据库忙时保持原开手或终局候选，有界事件循环退避，不重复消耗牌堆或机器人决策随机流。行动与广播之间的恢复以数据库提交屏障为准。
 
 定时器不直接修改状态，只向同一邮箱提交 `ActionTimedOut` 或 `BotDecisionReady`。任务携带 `hand_id + turn_id + acting_player_id + timer_generation`；旁观者加入、资料变化等无关 `state_version` 变化不取消或重置有效行动。暂停时保存剩余毫秒、递增 generation 并取消旧任务；恢复用新 generation 重建。动作完成、行动者变化或手牌结束同样使旧任务失效，同一 turn 最多接受一次动作。
 
@@ -84,7 +86,7 @@ HTTP 会话完成认证，WS 连接使用短时一次性票据。连接绑定 ac
 
 ## 8. 机器人扩展点
 
-`BotDecisionContextFactory` 通过只读接口构造当前行动者的白名单投影。`BotStrategy::decide(BotDecisionContext): BotDecision` 只返回动作意图。`BotDecisionRunner` 可对策略失败安全降级为合法过牌或弃牌，并在转换为 `PlayerAction` 前再次校验行动身份。Phase 2B 将把意图延迟随机 1–3 秒后以普通 `Act` 命令提交。任务身份使用 `hand_id + turn_id + acting_player_id + timer_generation`，无关版本变化不取消有效任务。
+`BotDecisionContextFactory` 通过只读接口构造当前行动者的白名单投影。`BotStrategy::decide(BotDecisionContext): BotDecision` 只返回动作意图。`BotDecisionRunner` 可对策略失败安全降级为合法过牌或弃牌，并在转换为 `PlayerAction` 前再次校验行动身份。权威进程为机器人调度随机 1–3 秒延迟，到期后通过普通 `Act` 提交。任务身份使用 `hand_id + turn_id + acting_player_id + timer_generation`，无关版本变化不取消有效任务。
 
 ## 9. 可观测性与运维
 

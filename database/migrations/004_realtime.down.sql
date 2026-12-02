@@ -1,0 +1,13 @@
+DROP TABLE ws_tickets;
+DROP INDEX dedup_room;
+ALTER TABLE request_dedup DROP COLUMN room_id;
+DROP TABLE room_pending;
+DROP TABLE room_members;
+ALTER TABLE room_seats DROP COLUMN occupied_order;
+ALTER TABLE room_seats DROP COLUMN ready;
+ALTER TABLE rooms DROP COLUMN boundary_hand_id;
+ALTER TABLE rooms DROP COLUMN closed_at;
+ALTER TABLE rooms DROP COLUMN last_activity_at;
+ALTER TABLE rooms DROP COLUMN closing_requested;
+ALTER TABLE rooms DROP COLUMN next_config_json;
+ALTER TABLE rooms DROP COLUMN password_hash;

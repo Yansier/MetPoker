@@ -1,5 +1,7 @@
 # Phase 2A 账号、玩家身份、永久钱包及数据库验收
 
+后续状态记录为已通过 Met 最终复审。以下保留 Phase 2A 交付时的实测和状态。
+
 审查基准为 `af375aad0b5972f3099493cd09c13ef0fe2fe007`，开工时本地 `main`、`origin/main` 与直接查询的 GitHub `main` 一致，工作区干净。Phase 1C.1 已通过 Met 最终复审，P2-01 已关闭。最终交付 SHA 为引入本报告的同一提交，可用 `git log -1 --format=%H -- docs/reviews/PHASE_2A_REPORT.md` 获取。Phase 2A 的实现位于应用服务、SQLite 适配、HTTP 前端控制器、CLI、迁移与集成测试。扑克与机器人领域代码保持原样。
 
 ## 环境与运行方式

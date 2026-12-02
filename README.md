@@ -4,7 +4,7 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ## 当前状态
 
-**Phase 2A.1 已交付，待 Met 最终复审。** 本轮修复最后一个活跃管理员保护、已登录客户端的游客签发冲突、买入和追加共用永久幂等键。实时房间、WS、计时器和 Vue 页面属于后续阶段。
+Phase 2A 和 Phase 2A.1 已通过 Met 最终复审。Phase 2B 已交付，等待 Met 远程审查，包含实时房间、WebSocket、计时、断线及故障恢复。Vue 页面属于后续阶段。[实时运行说明](docs/REALTIME.md)
 
 ## 技术栈
 
@@ -55,6 +55,8 @@ docs/                    产品、架构、协议、安全与验收契约
 - [Phase 1C.1 河牌跟弃边界复审报告](docs/reviews/PHASE_1C_1_REPORT.md)
 - [Phase 2A 实现与验收报告](docs/reviews/PHASE_2A_REPORT.md)
 - [Phase 2A.1 远程审查修复报告](docs/reviews/PHASE_2A_1_REPORT.md)
+- [实时运行说明](docs/REALTIME.md)
+- [Phase 2B 实现与验收](docs/reviews/PHASE_2B_REPORT.md)
 
 ## 开发原则
 
@@ -76,12 +78,16 @@ composer test:simulation
 composer test:phase2a
 composer test:http
 composer test:recovery
+composer test:realtime
+composer test:realtime-faults
+composer realtime:example
+composer realtime:load
 composer scenarios
 composer bots:simulate
 ```
 
 `test:simulation` 使用固定种子运行 10,000 手原始回归和 5,000 手强化边界牌局，在活跃行动轮次注入非法命令。`scenarios` 输出三组可重复的验收牌局。Composer 的 `platform.php` 固定为 8.2.0。详细接口与边界见 [核心引擎说明](docs/ENGINE.md)。
 
-在本地创建独立 SQLite 库、开通首管理员和启动仅绑定 loopback 的 HTTP 测试服务时，使用 [开发与部署规划](docs/DEPLOYMENT.md)。HTTP 入口只注册本阶段的身份、历史、资金读取和后台用例。托管与结算由应用服务承接，离线集成测试使用真实引擎结果。
+本地创建独立 SQLite 库和首管理员见 [开发与部署规划](docs/DEPLOYMENT.md)。HTTP 房间请求经桥接由权威进程处理。多人示例和负载脚本使用真实 HTTP 与 WS。[实时运行说明](docs/REALTIME.md)
 
 本仓库暂不附带开源许可证；许可证选择由项目所有者后续确认。

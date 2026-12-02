@@ -10,7 +10,8 @@
     "ext-pdo": "*",
     "ext-pdo_sqlite": "*",
     "ext-sodium": "*",
-    "ext-sqlite3": "*"
+    "ext-sqlite3": "*",
+    "workerman/workerman": "^5.2.4"
   },
   "require-dev": {
     "phpunit/phpunit": "^11.5"
@@ -39,6 +40,13 @@
     "test:phase2a": "php vendor/bin/phpunit tests/Integration",
     "test:http": "php vendor/bin/phpunit --filter Http",
     "test:recovery": "php vendor/bin/phpunit --filter PhaseTwoStorageTest",
+    "test:realtime": "php vendor/bin/phpunit --filter \"RoomServiceTest|Realtime\"",
+    "test:realtime-faults": "php vendor/bin/phpunit tests/Integration/RealtimeFaultTest.php",
+    "realtime:load": [
+      "Composer\\Config::disableProcessTimeout",
+      "php tests/run-realtime-load.php"
+    ],
+    "realtime:example": "php tests/run-realtime-load.php --example --warmup=0 --seconds=25 --min-actions=1",
     "scenarios": "php tests/run-scenarios.php",
     "bots:simulate": "php tests/run-bot-simulation.php"
   }

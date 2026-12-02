@@ -72,12 +72,13 @@ final class Ledger
         string $actorKind,
         ?string $actorAccountId = null,
         ?string $reason = null,
+        ?string $transactionId = null,
     ): array {
         self::assertBalanced(array_column($entries, 'delta'));
         if (count($entries) < 2) {
             throw new InvariantViolation('A transaction must record both sides of the transfer.');
         }
-        $id = $this->ids->newId('txn');
+        $id = $transactionId ?? $this->ids->newId('txn');
         $response['transaction_id'] = $id;
         $this->store->execute(
             'INSERT INTO ledger_transactions

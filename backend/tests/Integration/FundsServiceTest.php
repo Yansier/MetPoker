@@ -24,6 +24,7 @@ use MetPoker\Infrastructure\PhaseTwo\Services;
 use MetPoker\Tests\Support\DeckFactory;
 use MetPoker\Tests\Support\HandDriver;
 use PDOException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 
@@ -195,6 +196,32 @@ final class FundsServiceTest extends TestCase
         self::assertSame(200_000, $this->funds->verifyAccounting()['issued_total']);
     }
 
+    public static function ofAKindShowdowns(): iterable
+    {
+        yield 'three of a kind' => ['9D', 'three_of_a_kind'];
+        yield 'four of a kind' => ['AC', 'four_of_a_kind'];
+    }
+
+    #[DataProvider('ofAKindShowdowns')]
+    public function testOfAKindShowdownPersistsCanonicalStatisticsName(string $turnCard, string $category): void
+    {
+        $this->player('opponent', 'account002');
+        $this->buyPair();
+        $hand = $this->hand('ranks-at-showdown', ['1001' => 10_000, 'opponent' => 10_000], [1, 5], [
+            '2C', 'AS', '3D', 'AH', '4D', 'AD', '5H', '7C', '6H', $turnCard, '8S', 'JC',
+        ]);
+        $this->settlements->checkpoint('room-one', $hand, self::NOW);
+        HandDriver::act($hand, ActionType::AllIn);
+        HandDriver::act($hand, ActionType::Call);
+
+        $receipt = $this->settlements->settle('room-one', $hand, 'showdown-category', self::NOW + 1);
+        self::assertSame('SETTLED', $receipt['status']);
+        self::assertSame(20_000, $this->funds->escrow('room-one', '1001')['balance']);
+        self::assertSame(1, $this->funds->statistics('1001')['hand_types']->{$category});
+        self::assertSame($receipt, $this->settlements->settle('room-one', $hand, 'showdown-category', self::NOW + 2));
+        self::assertSame(1, $this->funds->statistics('1001')['hand_types']->{$category});
+    }
+
     public function testVoidVerifiesCheckpointAndLedgerWithoutInventingChips(): void
     {
         $this->player('opponent', 'account002');
@@ -267,7 +294,8 @@ final class FundsServiceTest extends TestCase
         $this->funds->buyIn('room-one', '1001', 1, 10_000, 'one-seat', 1, self::NOW);
         $this->store->execute("UPDATE room_seats SET status='pending_leave' WHERE player_id='1001'");
         $this->error('ROOM_STATE_CONFLICT', fn () => $this->funds->buyIn('room-two', '1001', 1, 10_000, 'other-seat', 1, self::NOW));
-        $this->constraint("INSERT INTO room_seats VALUES ('room-two',1,'1001',NULL,'occupied',1800000000)");
+        $this->constraint("INSERT INTO room_seats (room_id,seat_no,player_id,guest_id,status,updated_at)
+            VALUES ('room-two',1,'1001',NULL,'occupied',1800000000)");
         $this->constraint("INSERT INTO table_escrows(room_id,player_id,balance,updated_at) VALUES ('practice','1001',1,1800000000)");
         $this->constraint("UPDATE wallets SET balance='10' WHERE player_id='1001'");
         $this->constraint("UPDATE wallets SET balance=10.0 WHERE player_id='1001'");
@@ -276,7 +304,8 @@ final class FundsServiceTest extends TestCase
             [str_repeat('a', 64), str_repeat('b', 64)]);
         $this->store->execute("INSERT INTO guest_players(id,guest_session_id,display_name,expires_at) VALUES('gp','g','Guest Fixture',1)");
         $this->constraint("INSERT INTO wallets(player_id,balance,updated_at) VALUES('gp',1,0)");
-        $this->constraint("INSERT INTO room_seats VALUES ('room-two',2,NULL,'gp','occupied',1800000000)");
+        $this->constraint("INSERT INTO room_seats (room_id,seat_no,player_id,guest_id,status,updated_at)
+            VALUES ('room-two',2,NULL,'gp','occupied',1800000000)");
         $before = $this->funds->verifyAccounting();
         $this->store->execute("INSERT INTO practice_stacks(room_id,participant_id,balance,updated_at) VALUES ('practice','gp',50000,1800000000)");
         $this->error('ROOM_STATE_CONFLICT', fn () => $this->funds->buyIn('practice', '1001', 2, 10_000, 'never-formal', 1, self::NOW));
@@ -453,7 +482,8 @@ final class FundsServiceTest extends TestCase
             $seat = $type === 'BUY_IN' ? ($player === 'bot' ? 2 : 1) : null;
             $scope = ['room-one', $player, $operationId];
             if ($seat !== null) {
-                $this->store->execute("INSERT INTO room_seats VALUES ('room-one',?,?,NULL,'occupied',?)", [$seat, $player, self::NOW]);
+                $this->store->execute("INSERT INTO room_seats (room_id,seat_no,player_id,guest_id,status,updated_at)
+                    VALUES ('room-one',?,?,NULL,'occupied',?)", [$seat, $player, self::NOW]);
                 $this->store->execute("INSERT INTO table_escrows(room_id,player_id,balance,updated_at) VALUES ('room-one',?,0,?)", [$player, self::NOW]);
             }
             $wallet = $this->funds->wallet($player)['balance'] - $amount;

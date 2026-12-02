@@ -49,8 +49,9 @@ final class AuthService
         #[\SensitiveParameter] ?string $sessionToken = null,
         #[\SensitiveParameter] ?string $guestToken = null,
         #[\SensitiveParameter] ?string $preauthToken = null,
+        bool $touchSession = true,
     ): ?Principal {
-        return $this->session($sessionToken) ?? $this->guest($guestToken) ?? $this->anonymous($preauthToken);
+        return $this->session($sessionToken, $touchSession) ?? $this->guest($guestToken) ?? $this->anonymous($preauthToken);
     }
 
     public function anonymous(#[\SensitiveParameter] ?string $preauthToken): ?Principal
@@ -313,7 +314,7 @@ final class AuthService
             $row['csrf_hash'], null, $row['expires_at']);
     }
 
-    private function session(#[\SensitiveParameter] ?string $token): ?Principal
+    private function session(#[\SensitiveParameter] ?string $token, bool $touchSession): ?Principal
     {
         if (!$this->security->isToken($token)) {
             return null;
@@ -323,7 +324,7 @@ final class AuthService
         if ($row === null) {
             return null;
         }
-        if ($row['last_seen_at'] <= $now - self::TOUCH_INTERVAL) {
+        if ($touchSession && $row['last_seen_at'] <= $now - self::TOUCH_INTERVAL) {
             $row = $this->store->write(function () use ($row): ?array {
                 $now = $this->clock->now();
                 $current = IdentityRows::liveSession($this->store, 'id', $row['session_id'], $now);

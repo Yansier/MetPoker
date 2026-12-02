@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MetPoker\Tests\Integration;
 
 use MetPoker\Application\ApplicationError;
+use MetPoker\Application\Realtime\Recovery;
 use MetPoker\Domain\Poker\Betting\ActionType;
 use MetPoker\Domain\Poker\Game\PokerHand;
 use MetPoker\Domain\Poker\Table\Seat;
@@ -43,9 +44,9 @@ final class PhaseTwoStorageTest extends TestCase
         $store = SqliteStore::temporary($this->directory);
         $services = new Services($store, random_bytes(32));
         $runner = $services->migrations;
-        self::assertSame([false, false, false], array_column($runner->status(), 'applied'));
+        self::assertSame([false, false, false, false], array_column($runner->status(), 'applied'));
         $first = $runner->migrate();
-        self::assertSame([true, true, true], array_column($first, 'applied'));
+        self::assertSame([true, true, true, true], array_column($first, 'applied'));
         $rows = $store->all('SELECT * FROM schema_migrations ORDER BY version');
         self::assertSame($first, $runner->migrate());
         self::assertSame($rows, $store->all('SELECT * FROM schema_migrations ORDER BY version'));
@@ -54,7 +55,7 @@ final class PhaseTwoStorageTest extends TestCase
         self::assertSame(['foreign_keys' => 1], $store->one('PRAGMA foreign_keys'));
         self::assertSame(['synchronous' => 2], $store->one('PRAGMA synchronous'));
         self::assertSame(['timeout' => 5000], $store->one('PRAGMA busy_timeout'));
-        self::assertSame([false, false, false], array_column($runner->rollbackForTests(), 'applied'));
+        self::assertSame([false, false, false, false], array_column($runner->rollbackForTests(), 'applied'));
         self::assertSame($first, $runner->migrate());
         $store->execute('UPDATE schema_migrations SET checksum=? WHERE version=1', [str_repeat('0', 64)]);
         $this->expectExceptionMessage('checksum mismatch');
@@ -259,8 +260,8 @@ final class PhaseTwoStorageTest extends TestCase
         foreach (glob(Services::migrationDirectory() . '/*.sql') ?: [] as $path) {
             self::assertTrue(copy($path, $this->directory . '/' . basename($path)));
         }
-        file_put_contents($this->directory . '/004_test_future.sql', 'CREATE TABLE future (value INTEGER) STRICT;');
-        file_put_contents($this->directory . '/004_test_future.down.sql', 'DROP TABLE future;');
+        file_put_contents($this->directory . '/005_test_future.sql', 'CREATE TABLE future (value INTEGER) STRICT;');
+        file_put_contents($this->directory . '/005_test_future.down.sql', 'DROP TABLE future;');
         (new MigrationRunner($database, $this->directory, $clock))->migrate();
         $backup = $this->directory . '/future.mpbk';
         $target = $this->directory . '/target.sqlite';
@@ -273,5 +274,46 @@ final class PhaseTwoStorageTest extends TestCase
         }
         self::assertFileDoesNotExist($target);
         self::assertSame([], glob($this->directory . '/.metpoker-backup-*'));
+    }
+
+    public function testVersionThreeBackupUpgradesAndKeepsThePermanentFundsReceipt(): void
+    {
+        $source = SqliteStore::temporary($this->directory);
+        $clock = new SystemClock();
+        $ids = new RandomIds();
+        foreach (glob(Services::migrationDirectory() . '/00[1-3]_*.sql') ?: [] as $migration) {
+            self::assertTrue(copy($migration, $this->directory . '/' . basename($migration)));
+        }
+        $old = new MigrationRunner($source, $this->directory, $clock);
+        self::assertCount(3, $old->migrate());
+        $beforeChecksums = $source->all('SELECT version,name,checksum,applied_at FROM schema_migrations ORDER BY version');
+        $services = new Services($source, random_bytes(32), $clock, $ids);
+        $owner = $services->identity->bootstrapAdmin('old_owner', 'Old version', bin2hex(random_bytes(16)));
+        $now = $clock->now();
+        $source->execute("INSERT INTO rooms(id,code,type,owner_account_id,status,config_json,created_at) VALUES ('old','old','normal',?,'waiting','{}',?)",
+            [$owner['account_id'], $now]);
+        $receipt = $services->funds->buyIn('old', $owner['player_id'], 1, 10_000, 'old-buy', 1, $now);
+        $key = random_bytes(32);
+        $archive = $this->directory . '/v3.mpbk';
+        $target = $this->directory . '/v4.sqlite';
+        (new BackupService($this->directory, $clock, $ids, 'upgrade-fixture', $key))->create($source, $archive);
+        (new BackupService(Services::migrationDirectory(), $clock, $ids, 'upgrade-fixture', $key))->restore($archive, $target);
+        $store = SqliteStore::open($target);
+        $updated = new Services($store, random_bytes(32), $clock, $ids);
+        try {
+            $updated->migrations->verify();
+            self::assertCount(4, $updated->migrations->status());
+            self::assertSame($beforeChecksums, $store->all('SELECT version,name,checksum,applied_at FROM schema_migrations WHERE version<=3 ORDER BY version'));
+            self::assertSame($receipt, $updated->funds->buyIn('old', $owner['player_id'], 1, 10_000, 'old-buy', 1, $now));
+            self::assertSame(10_000, $updated->funds->verifyAccounting()['escrow_total']);
+            $recovery = new Recovery($store, $updated->settlement, $updated->funds, $clock, $updated->audit);
+            self::assertSame(['closed' => 1, 'voided' => 0, 'returned' => 1, 'quarantined' => []], $recovery->run());
+            self::assertSame(['closed' => 0, 'voided' => 0, 'returned' => 0, 'quarantined' => []], $recovery->run());
+            self::assertSame(['wallet_total' => 100_000, 'escrow_total' => 0, 'issued_total' => 100_000, 'transaction_count' => 3],
+                $updated->funds->verifyAccounting());
+        } finally {
+            $store->close();
+            $source->close();
+        }
     }
 }

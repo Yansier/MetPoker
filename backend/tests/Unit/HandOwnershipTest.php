@@ -58,6 +58,32 @@ final class HandOwnershipTest extends TestCase
         self::assertSame(52, $deck->remaining());
     }
 
+    public function testClonedCandidateOwnsPlayerStatesAndDeckCursor(): void
+    {
+        $hand = PokerHand::start('candidate', [new Seat('A', 1, 100), new Seat('B', 3, 100)], 1, 10, 20,
+            DeckFactory::withTop(['2C', '3C', '4C', '5C', '6C', '7C', '8C', '9C', 'TC', 'JC', 'QC', 'KC']));
+        $turn = $hand->turnId();
+        $opening = [$hand->playerState('A'), $hand->playerState('B')];
+        $events = $hand->publicEvents();
+        $candidate = clone $hand;
+
+        HandDriver::act($candidate, ActionType::AllIn);
+        HandDriver::act($candidate, ActionType::Call);
+
+        self::assertSame(['7C', '8C', '9C', 'JC', 'KC'], $candidate->boardCodes());
+        self::assertNotNull($candidate->settlement());
+        self::assertSame(48, $hand->remainingDeckCount());
+        self::assertSame(0, $hand->burnedCardCount());
+        self::assertSame($opening, [$hand->playerState('A'), $hand->playerState('B')]);
+        self::assertSame($events, $hand->publicEvents());
+        self::assertSame($turn, $hand->turnId());
+        self::assertNull($hand->settlement());
+
+        HandDriver::act($hand, ActionType::Fold);
+        self::assertSame([], $hand->boardCodes());
+        self::assertSame(40, $candidate->remainingDeckCount());
+    }
+
     public static function playerIds(): iterable
     {
         yield 'dense numeric IDs' => ['0', '1'];
