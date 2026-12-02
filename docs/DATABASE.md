@@ -54,6 +54,8 @@ SQLite 是永久事实源，使用 PDO 参数绑定，持久时间以 UTC Unix �
 | `recovery_runs` | id, recovery_key UNIQUE, hand/room, action, result, audit payload, created_at |
 | `request_dedup` | `principal_id, request_id` 复合唯一键, 带密钥 fingerprint, 安全 result_code/response_json, expires_at |
 
+手中买入/追加的待处理记录在 `room_pending.payload_json` 保存服务端确定的操作类型。追加另绑定 `room_seats.occupied_order` 与座位号。原入座失效时，边界事务在原去重记录中写入终态并移除队列项。资金业务键和请求指纹继续按原规则生成。旧待处理记录缺少入座依据时拒绝执行。结构仍使用原 `004` 迁移。
+
 流水 delta 可为有符号，但余额、桌栈和池不得为负。管理员调整通过 system 发行/回收科目解释总量变化；游戏转移的所有分录净和必须为零。
 
 邀请码注册使用单个 `BEGIN IMMEDIATE` 事务：按 code_hash 验证未撤销、未过期、used_count=0，条件更新为已使用，然后创建 Account、Human Player、初始钱包和初始流水；任一步失败全部回滚。唯一/条件更新保证并发只能成功一次。

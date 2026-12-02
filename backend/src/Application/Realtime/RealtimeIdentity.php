@@ -25,6 +25,34 @@ final readonly class RealtimeIdentity
         return $fresh;
     }
 
+    /** Record an already authorized client request. Read-only requests may proceed during brief write contention. */
+    public function recordActivity(Principal $actor): void
+    {
+        if ($actor->kind !== 'authenticated') {
+            return;
+        }
+        $seen = $this->store->one('SELECT last_seen_at FROM sessions WHERE id=?', [$actor->sessionId]);
+        if ($seen === null || $seen['last_seen_at'] > $this->clock->now() - IdentityRows::TOUCH_INTERVAL) {
+            return;
+        }
+        try {
+            $this->store->write(function () use ($actor): void {
+                $now = $this->clock->now();
+                $current = IdentityRows::liveSession($this->store, 'id', $actor->sessionId, $now);
+                if ($current === null || $current['kind'] !== 'P' || $current['account_id'] !== $actor->accountId
+                    || $current['player_id'] !== $actor->playerId || $current['last_seen_at'] > $now - IdentityRows::TOUCH_INTERVAL) {
+                    return;
+                }
+                $this->store->execute('UPDATE sessions SET last_seen_at=? WHERE id=?', [$now, $actor->sessionId]);
+            });
+        } catch (ApplicationError $error) {
+            if ($error->errorCode !== 'DATABASE_BUSY') {
+                throw $error;
+            }
+            // A subsequent live request retries. No background task can write a stale timestamp.
+        }
+    }
+
     /** Only the server may supply a session ID, for example after redeeming a bound ticket. */
     public function session(string $kind, string $sessionId): Principal
     {

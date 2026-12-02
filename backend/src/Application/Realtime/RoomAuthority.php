@@ -76,6 +76,7 @@ final class RoomAuthority
                 if ($type !== 'room.close') {
                     $this->rooms->assertAccess($actor, $receipt['room_id']);
                 }
+                $this->identity->recordActivity($actor);
                 return $receipt['data'];
             }
             if (($this->stopping && !in_array($type, ['game.action', 'room.resume', 'room.leave'], true))
@@ -89,6 +90,7 @@ final class RoomAuthority
             }
             $connected = $roomId === null ? [] : $this->online($roomId);
             if (in_array($type, self::GAME_COMMANDS, true)) {
+                $this->updateConnections($roomId, deferBusy: false);
                 $plan = $this->game->prepareCommand($actor, $type, $roomId, $payload, $requestId, $connected);
             } elseif ($type === 'room.ws_ticket') {
                 $plan = new PreparedCommand(($this->issueTicket)($actor, $roomId), static function (): void {});
@@ -103,6 +105,7 @@ final class RoomAuthority
                 return $this->store->write(function () use ($actor, $type, $roomId, $payload, $requestId, $fingerprint, $plan, $prepared): array {
                     $this->authorize($this->identity->refresh($actor), $type, $roomId, $payload, $prepared);
                     if (($previous = $this->receipt($actor, $requestId, $fingerprint)) !== null) {
+                        $this->identity->recordActivity($actor);
                         return ['data' => $previous['data'], 'replayed' => true, 'room_id' => $previous['room_id']];
                     }
                     $result = ($plan->persist)();
@@ -118,6 +121,7 @@ final class RoomAuthority
                             $closed === null ? PHP_INT_MAX : $closed + 86_400, $target],
                     );
                     $this->limitClosedReceipts($target, $closed);
+                    $this->identity->recordActivity($actor);
                     return ['data' => $result, 'replayed' => false, 'room_id' => $target];
                 });
             };
@@ -157,14 +161,18 @@ final class RoomAuthority
 
     public function summary(Principal $actor, string $roomId): array
     {
-        return $this->projection($actor, $roomId, false);
+        $summary = $this->projection($actor, $roomId, false);
+        $this->identity->recordActivity($actor);
+        return $summary;
     }
 
     public function listRooms(Principal $actor): array
     {
-        return ['items' => array_map(fn (array $room): array => [
+        $items = array_map(fn (array $room): array => [
             ...$room, 'connected_members' => count($this->online($room['room_id'])),
-        ], $this->rooms->listForAdmin($this->identity->refresh($actor)))];
+        ], $this->rooms->listForAdmin($this->identity->refresh($actor)));
+        $this->identity->recordActivity($actor);
+        return ['items' => $items];
     }
 
     public function connect(string $connectionId, Principal $actor, string $roomId): array
@@ -177,7 +185,9 @@ final class RoomAuthority
         }
         $this->connections[$connectionId] = ['actor' => $actor, 'room' => $roomId,
             'joined' => $room['version'], 'spectator' => !$this->isSeated($roomId, $actor->playerId)];
-        unset($this->disconnected[$roomId][$actor->playerId]);
+        if (($this->disconnected[$roomId][$actor->playerId] ?? PHP_INT_MAX) > ($this->monotonicMs)()) {
+            unset($this->disconnected[$roomId][$actor->playerId]);
+        }
         $this->connectionChanges[$roomId] = true;
         if (!isset($this->pending[$roomId])) {
             $this->updateConnections($roomId);
@@ -205,7 +215,7 @@ final class RoomAuthority
                 && ($this->isSeated($room, $player) || ($connection['actor']->accountId !== null
                     ? $row['owner_account_id'] === $connection['actor']->accountId
                     : $row['owner_guest_session_id'] === $connection['actor']->sessionId))) {
-                $this->disconnected[$room][$player] = ($this->monotonicMs)() + 1_000 * ($row['config']['disconnect_seconds'] ?? 120);
+                $this->disconnected[$room][$player] ??= ($this->monotonicMs)() + 1_000 * ($row['config']['disconnect_seconds'] ?? 120);
                 $this->connectionChanges[$room] = true;
             }
         }
@@ -216,11 +226,14 @@ final class RoomAuthority
         return isset($this->connections[$connectionId]);
     }
 
-    public function sync(string $connectionId, int $lastVersion): array
+    public function sync(string $connectionId, int $lastVersion, bool $clientRequest = false): array
     {
         $connection = $this->connections[$connectionId] ?? throw new ApplicationError('AUTH_REQUIRED', 401);
         $room = $connection['room'];
         $snapshot = $this->snapshot($connection['actor'], $room);
+        if ($clientRequest) {
+            $this->identity->recordActivity($connection['actor']);
+        }
         $version = $snapshot['state_version'];
         $isSpectator = !$this->isSeated($room, $connection['actor']->playerId);
         if ($isSpectator !== $connection['spectator']) {
@@ -238,7 +251,13 @@ final class RoomAuthority
                 if (!isset($this->events[$room][$next])) {
                     break;
                 }
-                $batches[] = $this->events[$room][$next];
+                $batch = $this->events[$room][$next];
+                if (($batch['type'] ?? null) !== 'projection.advanced') {
+                    $batch['viewer_role'] = 'spectator';
+                    $batch['viewer_is_owner'] = isset($batch['owner_player_id'])
+                        && $batch['owner_player_id'] === $connection['actor']->playerId;
+                }
+                $batches[] = $batch;
             }
             if (count($batches) === $version - $lastVersion) {
                 return ['type' => 'room.events', 'payload' => ['room_id' => $room, 'state_version' => $version, 'batches' => $batches]];
@@ -332,8 +351,13 @@ final class RoomAuthority
             }
             return;
         }
-        $this->updateConnections($room, deferBusy: false);
         $online = $this->online($room);
+        if ($this->game->hasPendingAction($room)) {
+            $action = $this->game->prepareTick($room, $online);
+            $this->runPlan($room, $action);
+            return;
+        }
+        $this->updateConnections($room, deferBusy: false);
         $active = $this->game->hasActiveHand($room);
         foreach ($this->disconnected[$room] ?? [] as $player => $until) {
             if ($until <= $now && (!$active || count(array_filter($this->rooms->seats($room),
@@ -354,12 +378,8 @@ final class RoomAuthority
         $plan ??= $this->game->prepareTick($room, $online);
         if ($plan === null && !$this->stopping && !$active) {
             $fresh = $this->online($room, refresh: true);
-            if (($start = $this->game->prepareStart($room, $fresh)) !== null) {
-                $this->runPlan($room, $start, function () use ($room, $fresh): void {
-                    if ($fresh !== $this->online($room, refresh: true)) {
-                        throw new ApplicationError('VERSION_CONFLICT', 409);
-                    }
-                });
+            if (($start = $this->game->prepareStart($room, $fresh, fn (): array => $this->online($room, refresh: true))) !== null) {
+                $this->runPlan($room, $start);
                 return;
             }
         }
@@ -372,11 +392,11 @@ final class RoomAuthority
 
     private function updateConnections(string $room, bool $deferBusy = true): void
     {
-        if (!isset($this->connectionChanges[$room])) {
+        if (!isset($this->connectionChanges[$room]) || isset($this->pending[$room]) || $this->game->hasPendingAction($room)) {
             return;
         }
         try {
-            $plan = $this->game->connectionChanged($room, $this->online($room));
+            $plan = $this->game->connectionChanged($room, $this->online($room), $this->disconnected[$room] ?? []);
             if ($plan !== null) {
                 $this->runPlan($room, $plan);
             }
@@ -388,14 +408,11 @@ final class RoomAuthority
         }
     }
 
-    private function runPlan(string $room, PreparedCommand $plan, ?\Closure $before = null): void
+    private function runPlan(string $room, PreparedCommand $plan): void
     {
         try {
             $this->observe('before_write', $plan, $room);
-            $result = $this->store->write(static function () use ($before, $plan): array {
-                $before?->__invoke();
-                return ($plan->persist)();
-            });
+            $result = $this->store->write($plan->persist);
         } catch (\Throwable $error) {
             if ($error instanceof ApplicationError && $error->errorCode === 'DATABASE_BUSY') {
                 if ($plan->onBusy !== null) {
@@ -446,6 +463,9 @@ final class RoomAuthority
             $this->boundary[$room] = $result['hand_id'];
         }
         $this->publish($room);
+        if ($plan->kind === 'game.action') {
+            $this->updateConnections($room);
+        }
     }
 
     private function publish(string $id, bool $privateOnly = false): void
@@ -455,16 +475,9 @@ final class RoomAuthority
         if (isset($this->events[$id][$version])) {
             return;
         }
-        $public = ['room_id' => $id, 'state_version' => $version, 'status' => $room['status'],
-            'seats' => array_map(static fn (array $seat): array => [
-                'seat_no' => $seat['seat_no'], 'player_id' => $seat['player_id'], 'kind' => $seat['kind'],
-                'display_name' => $seat['display_name'], 'difficulty' => $seat['difficulty'],
-                'status' => $seat['status'], 'ready' => $seat['ready'],
-                'stack' => $room['status'] === 'active' ? null : $seat['stack'],
-            ], $this->rooms->seats($id)), 'hand' => (object) $this->game->projection($id, null)];
         $this->events[$id][$version] = $privateOnly ? [
             'type' => 'projection.advanced', 'room_id' => $id, 'state_version' => $version,
-        ] : $public;
+        ] : [...$this->rooms->publicProjection($room), 'hand' => (object) $this->game->projection($id, null)];
         $this->events[$id] = array_slice($this->events[$id], -self::EVENT_LIMIT, preserve_keys: true);
         $this->peakVersions = max($this->peakVersions, count($this->events[$id]));
         if ($this->publisher !== null) {

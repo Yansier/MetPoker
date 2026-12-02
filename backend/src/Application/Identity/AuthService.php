@@ -15,7 +15,6 @@ final class AuthService
     public const SESSION_TTL = 604_800;
     public const PREAUTH_TTL = 3_600;
     public const GUEST_TTL = 86_400;
-    private const TOUCH_INTERVAL = 60;
 
     public function __construct(
         private readonly Store $store,
@@ -324,7 +323,7 @@ final class AuthService
         if ($row === null) {
             return null;
         }
-        if ($touchSession && $row['last_seen_at'] <= $now - self::TOUCH_INTERVAL) {
+        if ($touchSession && $row['last_seen_at'] <= $now - IdentityRows::TOUCH_INTERVAL) {
             $row = $this->store->write(function () use ($row): ?array {
                 $now = $this->clock->now();
                 $current = IdentityRows::liveSession($this->store, 'id', $row['session_id'], $now);

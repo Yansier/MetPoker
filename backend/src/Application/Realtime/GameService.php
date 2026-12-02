@@ -38,7 +38,7 @@ final class GameService
     private array $hands = [];
     /** @var array<string, array{plan:PreparedCommand,settled:bool}> */
     private array $pendingActions = [];
-    /** @var array<string, array{plan:PreparedCommand,version:int}> */
+    /** @var array<string, array{plan:PreparedCommand,version:int,attendees:array}> */
     private array $pendingStarts = [];
     private readonly BotDecisionContextFactory $botContext;
     private readonly BotDecisionRunner $botRunner;
@@ -74,6 +74,11 @@ final class GameService
         return $this->pendingActions[$roomId]['settled'] ?? false;
     }
 
+    public function hasPendingAction(string $roomId): bool
+    {
+        return isset($this->pendingActions[$roomId]);
+    }
+
     public function forget(string $roomId): void
     {
         unset($this->hands[$roomId], $this->pendingActions[$roomId], $this->pendingStarts[$roomId]);
@@ -95,8 +100,11 @@ final class GameService
         return $this->persistClock($roomId, $candidate);
     }
 
-    /** @param list<string> $connectedPlayerIds */
-    public function prepareStart(string $roomId, array $connectedPlayerIds): ?PreparedCommand
+    /**
+     * @param list<string> $connectedPlayerIds
+     * @param (Closure():list<string>)|null $refreshConnected
+     */
+    public function prepareStart(string $roomId, array $connectedPlayerIds, ?Closure $refreshConnected = null): ?PreparedCommand
     {
         if ($this->hasActiveHand($roomId)) {
             return null;
@@ -114,7 +122,7 @@ final class GameService
             return null;
         }
         $pending = $this->pendingStarts[$roomId] ?? null;
-        if ($pending !== null && $room['version'] === $pending['version']) {
+        if ($pending !== null && $room['version'] === $pending['version'] && $eligible === $pending['attendees']) {
             return $pending['plan'];
         }
         unset($this->pendingStarts[$roomId]);
@@ -150,9 +158,10 @@ final class GameService
 
         $reference = null;
         $plan = new PreparedCommand(
-            function () use ($roomId, $room, $eligible, $connectedPlayerIds, $hand, $botSnapshots, $time, $terminal, $persistSettlement): array {
+            function () use ($roomId, $room, $eligible, $connectedPlayerIds, $refreshConnected, $hand, $botSnapshots, $time, $terminal, $persistSettlement): array {
+                $currentConnected = $refreshConnected === null ? $connectedPlayerIds : $refreshConnected();
                 if ($this->rooms->room($roomId)['version'] !== $room['version']
-                    || $this->eligibleSeats($roomId, $connectedPlayerIds) !== $eligible) {
+                    || $this->eligibleSeats($roomId, $currentConnected) !== $eligible) {
                     throw new ApplicationError('VERSION_CONFLICT', 409);
                 }
                 if ($room['type'] === 'normal') {
@@ -181,10 +190,10 @@ final class GameService
                 $this->scheduleTurn($candidate);
                 $this->hands[$roomId] = $candidate;
             },
-            function () use ($roomId, $room, &$reference): void {
+            function () use ($roomId, $room, $eligible, &$reference): void {
                 $plan = $reference?->get();
                 if ($plan !== null) {
-                    $this->pendingStarts[$roomId] = ['plan' => $plan, 'version' => $room['version']];
+                    $this->pendingStarts[$roomId] = ['plan' => $plan, 'version' => $room['version'], 'attendees' => $eligible];
                 }
             },
             function (\Throwable $error) use ($roomId): void {
@@ -250,32 +259,42 @@ final class GameService
         return $this->prepareAction($roomId, $live, new PlayerAction($hand->handId(), $hand->turnId(), $actor->playerId, $action, $target));
     }
 
-    /** @param list<string> $connectedPlayerIds */
-    public function connectionChanged(string $roomId, array $connectedPlayerIds): ?PreparedCommand
+    /**
+     * @param list<string> $connectedPlayerIds
+     * @param array<string, int>|null $disconnectDeadlines Deadlines recorded by the room authority at last disconnect.
+     */
+    public function connectionChanged(string $roomId, array $connectedPlayerIds, ?array $disconnectDeadlines = null): ?PreparedCommand
     {
         $live = $this->hands[$roomId] ?? null;
         if ($live === null || !$this->hasActiveHand($roomId) || $live->finishing || isset($this->pendingActions[$roomId])) {
             return null;
         }
         $now = ($this->monotonicMs)();
-        $expired = $this->expireDisconnect($roomId, $live, $connectedPlayerIds, $now);
-        if ($expired !== null) {
-            return $expired;
-        }
         $human = self::humanSeats($this->rooms->seats($roomId));
         $sole = count($human) === 1 ? $human[0] : null;
-        $disconnected = $sole !== null && $sole['status'] === 'occupied'
-            && !in_array($sole['player_id'], $connectedPlayerIds, true) ? $sole['player_id'] : null;
+        $disconnected = null;
+        $deadline = null;
+        if ($sole !== null && $sole['status'] === 'occupied') {
+            $player = $sole['player_id'];
+            $deadline = $disconnectDeadlines === null ? $live->disconnectExpiresMs : ($disconnectDeadlines[$player] ?? null);
+            if ($deadline !== null && $deadline <= $now) {
+                return $this->finishDisconnected($roomId, $live, $player, $connectedPlayerIds, $now);
+            }
+            if (!in_array($player, $connectedPlayerIds, true)) {
+                $disconnected = $player;
+                $deadline ??= $now + $live->disconnectGraceMs;
+            } else {
+                $deadline = null;
+            }
+        }
         $finish = $sole !== null && $sole['status'] === 'pending_leave';
         $releaseManual = $live->manuallyPaused && ($this->rooms->room($roomId)['closing_requested'] ?? false);
-        if ($disconnected === $live->disconnectedPlayer && !$finish && !$releaseManual) {
+        if ($disconnected === $live->disconnectedPlayer && $deadline === $live->disconnectExpiresMs && !$finish && !$releaseManual) {
             return null;
         }
         $candidate = clone $live;
         $candidate->disconnectedPlayer = $disconnected;
-        if ($disconnected !== $live->disconnectedPlayer) {
-            $candidate->disconnectExpiresMs = $disconnected === null ? null : $now + $live->disconnectGraceMs;
-        }
+        $candidate->disconnectExpiresMs = $deadline;
         if ($finish) {
             $candidate->finishing = true;
         }
@@ -458,13 +477,18 @@ final class GameService
         if ($live->disconnectExpiresMs === null || $live->disconnectExpiresMs > $now || $live->disconnectedPlayer === null) {
             return null;
         }
+        return $this->finishDisconnected($roomId, $live, $live->disconnectedPlayer, $connectedPlayerIds, $now);
+    }
+
+    private function finishDisconnected(string $roomId, LiveHand $live, string $player, array $connectedPlayerIds, int $now): PreparedCommand
+    {
         $candidate = clone $live;
         $candidate->finishing = true;
         $candidate->manuallyPaused = false;
         $candidate->disconnectedPlayer = null;
         $candidate->disconnectExpiresMs = null;
         $this->reclock($live, $candidate, $now);
-        return $this->persistClock($roomId, $candidate, $live->disconnectedPlayer, $connectedPlayerIds);
+        return $this->persistClock($roomId, $candidate, $player, $connectedPlayerIds);
     }
 
     private function preparePause(string $roomId, LiveHand $live, array $seat, array $humanSeats, bool $pause): PreparedCommand
@@ -573,7 +597,9 @@ final class GameService
             $seat['status'] === 'occupied' && $seat['eligible'] && $seat['stack'] > 0
                 && ($seat['kind'] === 'bot' || ($seat['ready'] && in_array($seat['player_id'], $connectedPlayerIds, true))));
         usort($seats, static fn (array $a, array $b): int => $a['seat_no'] <=> $b['seat_no']);
-        return $seats;
+        return array_map(static fn (array $seat): array => [
+            'seat_no' => $seat['seat_no'], 'player_id' => $seat['player_id'], 'kind' => $seat['kind'], 'stack' => $seat['stack'],
+        ], $seats);
     }
 
     private static function humanSeats(array $seats): array

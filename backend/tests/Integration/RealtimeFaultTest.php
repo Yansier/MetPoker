@@ -36,7 +36,11 @@ final class RealtimeFaultTest extends TestCase
         self::assertTrue(mkdir($this->directory, 0700));
         $this->store = SqliteStore::temporary($this->directory);
         $key = random_bytes(32);
-        file_put_contents($this->directory . '/key', bin2hex($key));
+        $keyPath = $this->directory . '/key';
+        self::assertSame(64, file_put_contents($keyPath, bin2hex($key)));
+        if (DIRECTORY_SEPARATOR === '/') {
+            self::assertTrue(chmod($keyPath, 0600));
+        }
         $this->services = new Services($this->store, $key);
         $this->services->migrations->migrate();
         $firstPassword = bin2hex(random_bytes(16));
@@ -51,7 +55,7 @@ final class RealtimeFaultTest extends TestCase
         $this->origin = 'http://127.0.0.1:' . $this->httpPort;
         $this->environment = [
             ...getenv(), 'METPOKER_ENV' => 'testing', 'METPOKER_TEST_LOOPBACK' => '1',
-            'METPOKER_DB' => $this->store->path, 'METPOKER_KEY_FILE' => $this->directory . '/key',
+            'METPOKER_DB' => $this->store->path, 'METPOKER_KEY_FILE' => $keyPath,
             'METPOKER_ORIGIN' => $this->origin, 'METPOKER_WS_PORT' => (string) $this->webSocketPort,
             'METPOKER_IPC_PORT' => (string) $bridgePort, 'METPOKER_WS_CERT' => '', 'METPOKER_WS_PRIVATE_KEY' => '',
         ];
@@ -146,8 +150,15 @@ final class RealtimeFaultTest extends TestCase
         $first = $this->launchWorker('after_start');
         $authority = $this->awaitAuthority();
         $duplicate = $this->launchWorker();
-        $this->await(static fn () => !proc_get_status($duplicate)['running'] ? true : null, 'second authority must exit');
-        self::assertStringContainsString('AUTHORITY_ALREADY_RUNNING', file_get_contents($this->directory . '/process-3.log'));
+        $exited = $this->await(static function () use ($duplicate): ?array {
+            $status = proc_get_status($duplicate);
+            return $status['running'] ? null : $status;
+        }, 'second authority must exit');
+        self::assertNotSame($authority['pid'], $exited['pid']);
+        $log = file_get_contents($this->directory . '/process-3.log');
+        $workermanPreflight = DIRECTORY_SEPARATOR === '/' && preg_match('/Workerman\[[^\r\n]+\] already running/', $log) === 1;
+        self::assertTrue(str_contains($log, 'AUTHORITY_ALREADY_RUNNING') || $workermanPreflight,
+            'The second process must identify the existing authority as the reason for exiting.');
         self::assertSame($authority['pid'], ((array) $this->bridge->control('authority.status'))['pid']);
 
         [$room] = $this->createReadyTable($http);

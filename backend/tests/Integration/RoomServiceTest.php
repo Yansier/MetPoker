@@ -7,10 +7,22 @@ namespace MetPoker\Tests\Integration;
 use MetPoker\Application\ApplicationError;
 use MetPoker\Application\Identity\Principal;
 use MetPoker\Application\Realtime\RoomCleanup;
+use MetPoker\Application\Realtime\GameService;
+use MetPoker\Application\Realtime\RealtimeIdentity;
+use MetPoker\Application\Realtime\Recovery;
+use MetPoker\Application\Realtime\RoomAuthority;
 use MetPoker\Application\Realtime\RoomService;
+use MetPoker\Application\Realtime\Tickets;
+use MetPoker\Domain\Poker\Betting\ActionType;
+use MetPoker\Domain\Poker\Game\PokerHand;
+use MetPoker\Domain\Poker\Table\Seat;
 use MetPoker\Infrastructure\Persistence\SqliteStore;
 use MetPoker\Infrastructure\PhaseTwo\Services;
 use MetPoker\Tests\Support\IdentityClock;
+use MetPoker\Tests\Support\DeckFactory;
+use MetPoker\Tests\Support\HandDriver;
+use MetPoker\Tests\Support\SeededRandomSource;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class RoomServiceTest extends TestCase
@@ -141,6 +153,155 @@ final class RoomServiceTest extends TestCase
         self::assertSame(94_000, $this->services->funds->wallet($this->owner->playerId)['balance']);
         self::assertSame(100_000, $this->services->funds->wallet($retired->playerId)['balance']);
         self::assertCount(1, $this->rooms->seats($room));
+    }
+
+    public static function changedAdmissions(): array
+    {
+        return ['leave seat' => ['seat'], 'leave room' => ['room'], 'owner kick' => ['kick'],
+            'seat occupied by another' => ['another'], 'same player reseats' => ['reseat']];
+    }
+
+    #[DataProvider('changedAdmissions')]
+    public function testQueuedTopUpCannotChangeTheOriginalAdmission(string $change): void
+    {
+        [$room, $player, $hand, $authority] = $this->queuedTopUpFixture();
+        $oldAdmission = $this->rooms->seats($room)[1]['occupied_order'];
+        $this->call($change === 'kick' ? $this->owner : $player, 'room.leave', $room,
+            ['seat_no' => 2, 'leave_room' => $change === 'room']);
+        $this->completeTopUpFixtureHand($room, $hand);
+        self::assertSame('seat.vacated', $this->rooms->boundary($room, $hand->handId(), [])['outcome']);
+        self::assertSame(99_950, $this->services->funds->wallet($player->playerId)['balance']);
+
+        if ($change === 'another' || $change === 'reseat') {
+            $next = $player;
+            if ($change === 'another') {
+                $next = $this->player('other_occupant');
+                $this->call($next, 'room.join', $room);
+            }
+            $this->call($next, 'room.seat', $room, ['seat_no' => 2, 'amount' => 5_000]);
+            self::assertNotSame($oldAdmission, $this->rooms->seats($room)[1]['occupied_order']);
+        }
+
+        $before = $this->topUpState($room, $player);
+        $result = $this->rooms->boundary($room, $hand->handId(), []);
+        self::assertSame($before, $this->topUpState($room, $player), 'The queued top-up must not affect a vacated or new admission.');
+        self::assertSame('rejected', $result['queued_result']['status']);
+        self::assertSame('SEAT_ADMISSION_CHANGED', $result['queued_result']['code']);
+        self::assertFalse($this->rooms->boundary($room, $hand->handId(), [])['more']);
+
+        if ($change === 'room' || $change === 'kick') {
+            $this->reject('FORBIDDEN', fn () => $authority->command($player, 'room.buy_in', $room, ['amount' => 2_000], 'old-top-up'));
+        } else {
+            $replayed = $authority->command($player, 'room.buy_in', $room, ['amount' => 2_000], 'old-top-up');
+            self::assertSame('rejected', $replayed['outcome']);
+            self::assertSame('SEAT_ADMISSION_CHANGED', $replayed['code']);
+        }
+        self::assertSame($before, $this->topUpState($room, $player));
+    }
+
+    public function testQueuedTopUpWithUnchangedAdmissionReplaysItsTerminalReceipt(): void
+    {
+        [$room, $player, $hand, $authority] = $this->queuedTopUpFixture();
+        $before = $this->store->one("SELECT fingerprint,expires_at FROM request_dedup WHERE request_id='old-top-up'");
+        $this->completeTopUpFixtureHand($room, $hand);
+        $result = $this->rooms->boundary($room, $hand->handId(), []);
+        self::assertSame('applied', $result['queued_result']['status']);
+        $state = $this->topUpState($room, $player);
+        self::assertSame([93_000, 6_950, 1], [$state['wallet'], $state['escrow'], $state['topups']]);
+        $replayed = $authority->command($player, 'room.buy_in', $room, ['amount' => 2_000], 'old-top-up');
+        self::assertSame('applied', $replayed['outcome']);
+        self::assertSame($result['state_version'], $replayed['state_version']);
+        self::assertSame($before, $this->store->one("SELECT fingerprint,expires_at FROM request_dedup WHERE request_id='old-top-up'"));
+        $this->reject('IDEMPOTENCY_KEY_REUSED', fn () => $authority->command($player, 'room.buy_in', $room, ['amount' => 2_001], 'old-top-up'));
+        self::assertSame($state, $this->topUpState($room, $player));
+    }
+
+    public static function deferredBuyIns(): array
+    {
+        return ['open seat' => [false], 'already seated through a different command' => [true]];
+    }
+
+    #[DataProvider('deferredBuyIns')]
+    public function testQueuedBuyInNeverBecomesATopUp(bool $alreadySeated): void
+    {
+        [$room, , $hand, $authority] = $this->queuedTopUpFixture();
+        $arriving = $this->player('queued_buy_in');
+        $this->call($arriving, 'room.join', $room);
+        $payload = ['seat_no' => 3, 'amount' => 5_000];
+        self::assertSame('queued', $authority->command($arriving, 'room.buy_in', $room, $payload, 'pending-buy-in')['outcome']);
+        $this->completeTopUpFixtureHand($room, $hand);
+        $this->rooms->boundary($room, $hand->handId(), []);
+        if ($alreadySeated) {
+            $this->call($arriving, 'room.seat', $room, ['seat_no' => 3, 'amount' => 5_000]);
+        }
+        $resolution = $this->rooms->boundary($room, $hand->handId(), [])['queued_result'];
+        self::assertSame($alreadySeated ? 'rejected' : 'applied', $resolution['status']);
+        if ($alreadySeated) {
+            self::assertSame('SEAT_ADMISSION_CHANGED', $resolution['code']);
+        }
+        $state = $this->topUpState($room, $arriving);
+        self::assertSame([95_000, 5_000, 3, 1], [$state['wallet'], $state['escrow'], $state['buyins'], $state['topups']]);
+        self::assertSame($resolution['status'], $authority->command($arriving, 'room.buy_in', $room, $payload, 'pending-buy-in')['outcome']);
+        self::assertSame($state, $this->topUpState($room, $arriving));
+    }
+
+    public function testQueuedTopUpWithoutRecordedAdmissionFailsClosed(): void
+    {
+        [$room, $player, $hand, $authority] = $this->queuedTopUpFixture();
+        $this->store->execute("UPDATE room_pending SET payload_json=json_remove(payload_json,'$._admission_intent') WHERE room_id=?", [$room]);
+        $this->completeTopUpFixtureHand($room, $hand);
+        $before = $this->topUpState($room, $player);
+        $result = $this->rooms->boundary($room, $hand->handId(), []);
+        self::assertSame('rejected', $result['queued_result']['status']);
+        self::assertSame('SEAT_ADMISSION_CHANGED', $result['queued_result']['code']);
+        self::assertSame('rejected', $authority->command($player, 'room.buy_in', $room, ['amount' => 2_000], 'old-top-up')['outcome']);
+        self::assertSame($before, $this->topUpState($room, $player));
+    }
+
+    public function testQueuedTopUpDoesNotAcceptClientSelectedAdmissionOrOperation(): void
+    {
+        [$room, $player, , $authority] = $this->queuedTopUpFixture();
+        $expected = $this->store->all('SELECT payload_json FROM room_pending WHERE room_id=?', [$room]);
+        $this->reject('ROOM_STATE_CONFLICT', fn () => $authority->command($player, 'room.buy_in', $room,
+            ['amount' => 2_000, 'seat_no' => 1], 'wrong-admission'));
+        $this->reject('VALIDATION_ERROR', fn () => $authority->command($player, 'room.buy_in', $room,
+            ['amount' => 2_000, 'kind' => 'temporary'], 'wrong-kind'));
+        $this->reject('VALIDATION_ERROR', fn () => $authority->command($player, 'room.buy_in', $room,
+            ['amount' => 2_000, '_admission_intent' => ['operation' => 'buy_in']], 'claimed-operation'));
+        self::assertSame($expected, $this->store->all('SELECT payload_json FROM room_pending WHERE room_id=?', [$room]));
+        $bound = json_decode($expected[0]['payload_json'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(2, $bound['seat_no']);
+        self::assertSame(['operation' => 'top_up', 'occupied_order' => $this->rooms->seats($room)[1]['occupied_order']],
+            $bound['_admission_intent']);
+    }
+
+    public function testClosingRoomTerminatesQueuedTopUpBeforeRetainedReceiptCanBeReplayed(): void
+    {
+        [$room, $player, $hand, $authority] = $this->queuedTopUpFixture();
+        $this->call($this->owner, 'room.close', $room);
+        $this->completeTopUpFixtureHand($room, $hand);
+        $this->endBoundary($room, $hand->handId());
+        $before = $this->topUpState($room, $player);
+        self::assertSame([99_950, 0, 0], [$before['wallet'], $before['escrow'], $before['topups']]);
+        self::assertSame('closed', $this->rooms->room($room)['status']);
+        $replayed = $authority->command($player, 'room.buy_in', $room, ['amount' => 2_000], 'old-top-up');
+        self::assertSame('rejected', $replayed['outcome']);
+        self::assertSame('ROOM_STATE_CONFLICT', $replayed['code']);
+        self::assertSame($before, $this->topUpState($room, $player));
+    }
+
+    public function testRecoveryRejectsQueuedTopUpAndPreservesOriginalFunds(): void
+    {
+        [$room, $player, $hand, $authority] = $this->queuedTopUpFixture();
+        $recover = new Recovery($this->store, $this->services->settlement, $this->services->funds, $this->clock, $this->services->audit);
+        self::assertSame(['closed' => 1, 'voided' => 1, 'returned' => 2, 'quarantined' => []], $recover->run());
+        self::assertSame('VOIDED', $this->store->one('SELECT status FROM hands WHERE id=?', [$hand->handId()])['status']);
+        $before = $this->topUpState($room, $player);
+        self::assertSame([100_000, 0, 0], [$before['wallet'], $before['escrow'], $before['topups']]);
+        $replay = $authority->command($player, 'room.buy_in', $room, ['amount' => 2_000], 'old-top-up');
+        self::assertSame(['rejected', 'ROOM_STATE_CONFLICT'], [$replay['outcome'], $replay['code']]);
+        self::assertSame(['closed' => 0, 'voided' => 0, 'returned' => 0, 'quarantined' => []], $recover->run());
+        self::assertSame($before, $this->topUpState($room, $player));
     }
 
     public function testConcurrentNormalAndPracticeAdmissionAllowsOnePermanentSeat(): void
@@ -325,6 +486,45 @@ final class RoomServiceTest extends TestCase
     private function create(Principal $actor, string $type): string
     {
         return $this->call($actor, 'room.create', null, ['type' => $type])['room_id'];
+    }
+
+    private function queuedTopUpFixture(): array
+    {
+        $player = $this->player('queued_top_up');
+        $room = $this->create($this->owner, 'normal');
+        $this->call($player, 'room.join', $room);
+        $this->call($this->owner, 'room.seat', $room, ['seat_no' => 1, 'amount' => 5_000]);
+        $this->call($player, 'room.seat', $room, ['seat_no' => 2, 'amount' => 5_000]);
+        $hand = PokerHand::start('phase-2b1-queued-top-up', [new Seat($this->owner->playerId, 1, 5_000), new Seat($player->playerId, 2, 5_000)],
+            2, 50, 100, DeckFactory::withTop([]));
+        $this->services->settlement->checkpoint($room, $hand, $this->clock->now());
+        $identity = new RealtimeIdentity($this->store, $this->clock);
+        $tickets = new Tickets($this->store, $this->clock, $this->services->security, $identity, $this->rooms);
+        $monotonic = static fn (): int => 10_000;
+        $game = new GameService($this->store, $this->rooms, $this->services->settlement, $this->services->bots, $this->clock,
+            $this->services->ids, new SeededRandomSource(1), new SeededRandomSource(2), new SeededRandomSource(3), new SeededRandomSource(4), $monotonic);
+        $authority = new RoomAuthority($this->store, $this->clock, $identity, $this->rooms, $game, $this->services->requestKey, $tickets->prepare(...), $monotonic);
+        $queued = $authority->command($player, 'room.buy_in', $room, ['amount' => 2_000], 'old-top-up');
+        self::assertSame('queued', $queued['outcome']);
+        self::assertSame(95_000, $this->services->funds->wallet($player->playerId)['balance']);
+        return [$room, $player, $hand, $authority];
+    }
+
+    private function completeTopUpFixtureHand(string $room, PokerHand $hand): void
+    {
+        HandDriver::act($hand, ActionType::Fold);
+        $this->services->settlement->settle($room, $hand, 'phase-2b1-queued-settlement', $this->clock->now());
+    }
+
+    private function topUpState(string $room, Principal $player): array
+    {
+        return [
+            'wallet' => $this->services->funds->wallet($player->playerId)['balance'],
+            'escrow' => $this->services->funds->escrow($room, $player->playerId)['balance'],
+            'buyins' => $this->store->one("SELECT COUNT(*) AS n FROM ledger_transactions WHERE business_type='BUY_IN'")['n'],
+            'topups' => $this->store->one("SELECT COUNT(*) AS n FROM ledger_transactions WHERE business_type='TOP_UP'")['n'],
+            'seats' => $this->rooms->seats($room),
+        ];
     }
 
     private function player(string $username): Principal

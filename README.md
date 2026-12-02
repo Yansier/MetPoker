@@ -4,7 +4,7 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ## 当前状态
 
-Phase 2A 和 Phase 2A.1 已通过 Met 最终复审。Phase 2B 已交付，等待 Met 远程审查，包含实时房间、WebSocket、计时、断线及故障恢复。Vue 页面属于后续阶段。[实时运行说明](docs/REALTIME.md)
+Phase 2A 和 Phase 2A.1 已通过 Met 最终复审。Phase 2B 已交付实时房间、WebSocket、计时、断线及故障恢复。Phase 2B.1 实时编排修复已交付，等待 Met 最终复审。[实时运行说明](docs/REALTIME.md)
 
 ## 技术栈
 
@@ -57,6 +57,7 @@ docs/                    产品、架构、协议、安全与验收契约
 - [Phase 2A.1 远程审查修复报告](docs/reviews/PHASE_2A_1_REPORT.md)
 - [实时运行说明](docs/REALTIME.md)
 - [Phase 2B 实现与验收](docs/reviews/PHASE_2B_REPORT.md)
+- [Phase 2B.1 实时编排审查修复](docs/reviews/PHASE_2B_1_REPORT.md)
 
 ## 开发原则
 

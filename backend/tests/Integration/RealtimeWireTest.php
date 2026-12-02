@@ -170,6 +170,178 @@ final class RealtimeWireTest extends TestCase
         }
     }
 
+    public function testSpectatorEventsReconstructCurrentPublicRoomStateAfterHttpMutations(): void
+    {
+        $server = new WireServerFixture();
+        try {
+            $server->start();
+            $owner = new WireHttpClient($server->http);
+            $player = new WireHttpClient($server->secondHttp, $server->origin);
+            $watcher = new WireHttpClient($server->http);
+            $ownerId = $this->ok($owner->login('wire_owner', $server->password))['account']['player_id'];
+            $playerId = $this->ok($player->login('wire_player', $server->password))['account']['player_id'];
+            $this->ok($watcher->login('wire_spectator', $server->password));
+            $room = $this->ok($owner->request('POST', '/rooms', ['type' => 'normal', 'auto_next_hand' => false]))['room_id'];
+            $path = '/rooms/' . $room;
+            $this->ok($player->request('POST', $path . '/join'));
+            $this->ok($watcher->request('POST', $path . '/join', ['spectator' => true]));
+            $ownerSocket = $this->connect($server, $owner, $room);
+            $watchSocket = $this->connect($server, $watcher, $room);
+            $ownerInitial = $this->requestSnapshot($ownerSocket, $room, 'owner-before-config');
+            $watchInitial = $this->requestSnapshot($watchSocket, $room, 'watch-before-config');
+            self::assertSame([50, 100, false, $ownerId, false, true], $this->roomSettings($ownerInitial));
+            self::assertSame([50, 100, false, $ownerId, false, false], $this->roomSettings($watchInitial));
+
+            $password = bin2hex(random_bytes(12));
+            $this->ok($owner->request('PATCH', $path, ['small_blind' => 100, 'big_blind' => 200, 'password' => $password]));
+            $versioned = [
+                'owner after config' => $this->applyEvents($ownerSocket, $room, $ownerInitial, 'owner-after-config'),
+                'watch after config' => $this->applyEvents($watchSocket, $room, $watchInitial, 'watch-after-config'),
+            ];
+            $current = [
+                'owner after config' => $this->requestSnapshot($ownerSocket, $room, 'owner-full-config'),
+                'watch after config' => $this->requestSnapshot($watchSocket, $room, 'watch-full-config'),
+            ];
+            foreach ($versioned as $state) {
+                self::assertArrayNotHasKey('password_hash', $state);
+                self::assertStringNotContainsString($password, json_encode($state, JSON_THROW_ON_ERROR));
+            }
+            self::assertSame([100, 200, true, $ownerId, false, true], $this->roomSettings($current['owner after config']));
+            self::assertSame([100, 200, true, $ownerId, false, false], $this->roomSettings($current['watch after config']));
+
+            $this->ok($owner->request('POST', $path . '/buy-ins', ['amount' => 5_000, 'seat_no' => 1]));
+            $this->ok($player->request('POST', $path . '/buy-ins', ['amount' => 5_000, 'seat_no' => 2]));
+            $playerSocket = $this->connect($server, $player, $room);
+            $this->ok($owner->request('POST', $path . '/ready', ['ready' => true]));
+            $this->ok($player->request('POST', $path . '/ready', ['ready' => true]));
+            $this->waitForHand($playerSocket);
+            $beforeLeave = $this->requestSnapshot($watchSocket, $room, 'watch-before-owner-leaves');
+            $this->ok($owner->request('DELETE', $path . '/seats/1'));
+            $versioned['watch after owner leaves'] = $this->applyEvents($watchSocket, $room, $beforeLeave, 'watch-after-owner-leaves');
+            $current['watch after owner leaves'] = $this->requestSnapshot($watchSocket, $room, 'watch-full-owner');
+            self::assertSame([100, 200, true, $playerId, false, false], $this->roomSettings($current['watch after owner leaves']));
+
+            $this->ok($player->request('POST', $path . '/close'));
+            $versioned['watch after closing intent'] = $this->applyEvents($watchSocket, $room, $beforeLeave, 'watch-after-closing');
+            $current['watch after closing intent'] = $this->requestSnapshot($watchSocket, $room, 'watch-full-closing');
+            self::assertSame([100, 200, true, $playerId, true, false], $this->roomSettings($current['watch after closing intent']));
+            self::assertSame(array_map($this->roomSettings(...), $current), array_map($this->roomSettings(...), $versioned));
+        } finally {
+            $server->close();
+        }
+    }
+
+    public function testSpectatorReplayFallsBackAtCacheGapAndRoleChanges(): void
+    {
+        $server = new WireServerFixture();
+        try {
+            $server->start();
+            $owner = new WireHttpClient($server->http);
+            $player = new WireHttpClient($server->secondHttp, $server->origin);
+            $watcher = new WireHttpClient($server->http);
+            $ownerId = $this->ok($owner->login('wire_owner', $server->password))['account']['player_id'];
+            $playerId = $this->ok($player->login('wire_player', $server->password))['account']['player_id'];
+            $this->ok($watcher->login('wire_spectator', $server->password));
+            $room = $this->ok($owner->request('POST', '/rooms', ['type' => 'normal', 'action_seconds' => 30,
+                'auto_next_hand' => false]))['room_id'];
+            $path = '/rooms/' . $room;
+            $this->ok($player->request('POST', $path . '/join', ['spectator' => true]));
+            $this->ok($watcher->request('POST', $path . '/join', ['spectator' => true]));
+            $ownerSocket = $this->connect($server, $owner, $room);
+            $playerSocket = $this->connect($server, $player, $room);
+            $watchSocket = $this->connect($server, $watcher, $room);
+            $initial = $this->requestSnapshot($playerSocket, $room, 'initial-spectator');
+            self::assertSame('spectator', $initial['viewer_role']);
+
+            for ($i = 0; $i < 65; ++$i) {
+                $this->ok($owner->request('PATCH', $path, ['action_seconds' => 31 + ($i % 2)]));
+                foreach ([$ownerSocket, $playerSocket, $watchSocket] as $connection) {
+                    $connection->poll();
+                }
+            }
+            $gap = $this->requestSnapshot($playerSocket, $room, 'gap-snapshot', $initial['state_version']);
+            self::assertSame($initial['state_version'] + 65, $gap['state_version']);
+            self::assertSame(31, $gap['config']['action_seconds']);
+
+            $this->ok($owner->request('POST', $path . '/buy-ins', ['amount' => 5_000, 'seat_no' => 1]));
+            $this->ok($player->request('POST', $path . '/buy-ins', ['amount' => 5_000, 'seat_no' => 2]));
+            $this->ok($owner->request('POST', $path . '/ready', ['ready' => true]));
+            $this->ok($player->request('POST', $path . '/ready', ['ready' => true]));
+            $ownerHand = $this->waitForHand($ownerSocket);
+            $seated = $this->requestSnapshot($playerSocket, $room, 'after-seating', $gap['state_version']);
+            self::assertSame('seated', $seated['viewer_role']);
+            self::assertSame($ownerHand['hand_id'], $seated['hand']['hand_id']);
+            self::assertCount(2, $seated['hand']['hole_cards']);
+            self::assertSame([], array_intersect($ownerHand['hole_cards'], $seated['hand']['hole_cards']));
+
+            self::assertSame('queued', $this->ok($player->request('POST', $path . '/buy-ins', ['amount' => 2_000], 'departing-top-up'))['outcome']);
+            self::assertSame('queued', $this->ok($player->request('DELETE', $path . '/seats/2'))['outcome']);
+            $watchPrior = $this->requestSnapshot($watchSocket, $room, 'watch-before-settlement');
+            $actor = $ownerHand['acting_player_id'] === $ownerId ? $ownerSocket : $playerSocket;
+            $actor->send(['type' => 'game.action', 'room_id' => $room, 'request_id' => 'fold-after-leave',
+                'expected_version' => $watchPrior['state_version'], 'hand_id' => $ownerHand['hand_id'],
+                'turn_id' => $ownerHand['turn_id'], 'payload' => ['action' => 'fold']]);
+            $actor->waitFor('game.action.accepted', 'fold-after-leave');
+
+            $until = microtime(true) + 3.0;
+            do {
+                $playerView = $this->requestSnapshot($playerSocket, $room, 'after-departure', $seated['state_version']);
+                if ($playerView['queued_results'] !== []) {
+                    break;
+                }
+                usleep(20_000);
+            } while (microtime(true) < $until);
+            self::assertSame('spectator', $playerView['viewer_role']);
+            self::assertNotContains($playerId, array_column($playerView['seats'], 'player_id'));
+            self::assertArrayNotHasKey('hole_cards', $playerView['hand']);
+            self::assertArrayNotHasKey('legal_actions', $playerView['hand']);
+            self::assertSame([['request_id' => 'departing-top-up', 'status' => 'rejected', 'code' => 'SEAT_ADMISSION_CHANGED',
+                'state_version' => $playerView['queued_results'][0]['state_version'] ?? null]], $playerView['queued_results']);
+            $batches = $this->requestEvents($watchSocket, $room, 'watch-after-settlement', $watchPrior['state_version']);
+            $marker = array_values(array_filter($batches['batches'], static fn (array $batch): bool => ($batch['type'] ?? null) === 'projection.advanced'));
+            self::assertSame([['type' => 'projection.advanced', 'room_id' => $room,
+                'state_version' => $playerView['queued_results'][0]['state_version']]], $marker);
+            self::assertStringNotContainsString('departing-top-up', json_encode($batches, JSON_THROW_ON_ERROR));
+        } finally {
+            $server->close();
+        }
+    }
+
+    private function requestSnapshot(WireWebSocketClient $connection, string $room, string $requestId, int $version = 0): array
+    {
+        $connection->send(['type' => 'room.sync.request', 'room_id' => $room, 'request_id' => $requestId,
+            'payload' => ['last_seen_version' => $version]]);
+        return $connection->waitFor('room.snapshot', $requestId)['payload'];
+    }
+
+    private function applyEvents(WireWebSocketClient $connection, string $room, array $prior, string $requestId): array
+    {
+        $payload = $this->requestEvents($connection, $room, $requestId, $prior['state_version']);
+        foreach ($payload['batches'] as $batch) {
+            self::assertSame($prior['state_version'] + 1, $batch['state_version']);
+            self::assertSame('spectator', $batch['viewer_role']);
+            self::assertIsBool($batch['viewer_is_owner']);
+            self::assertArrayNotHasKey('hole_cards', $batch['hand'] ?? []);
+            self::assertArrayNotHasKey('legal_actions', $batch['hand'] ?? []);
+            $prior = array_replace($prior, $batch);
+        }
+        self::assertSame($payload['state_version'], $prior['state_version']);
+        return $prior;
+    }
+
+    private function requestEvents(WireWebSocketClient $connection, string $room, string $requestId, int $version): array
+    {
+        $connection->send(['type' => 'room.sync.request', 'room_id' => $room, 'request_id' => $requestId,
+            'payload' => ['last_seen_version' => $version]]);
+        return $connection->waitFor('room.events', $requestId)['payload'];
+    }
+
+    private function roomSettings(array $projection): array
+    {
+        return [$projection['config']['small_blind'], $projection['config']['big_blind'], $projection['has_password'],
+            $projection['owner_player_id'], $projection['closing'], $projection['viewer_is_owner']];
+    }
+
     private function loseIpcReplyAfterBuyIn(WireServerFixture $server, WireHttpClient $http, string $room, string $player): void
     {
         $token = $http->cookie(Endpoints::SESSION);

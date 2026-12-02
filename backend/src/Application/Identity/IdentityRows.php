@@ -12,6 +12,7 @@ final class IdentityRows
 {
     public const IDLE = 86_400;
     public const RECENT = 900;
+    public const TOUCH_INTERVAL = 60;
     public const ACCOUNT_SELECT = 'SELECT a.id AS account_id,a.username,a.password_hash,a.role,a.status,a.must_change_password,'
         . 'a.auth_generation,a.created_at,a.updated_at,p.id AS player_id,p.display_name,p.avatar '
         . "FROM accounts a JOIN players p ON p.account_id = a.id AND p.kind = 'human'";

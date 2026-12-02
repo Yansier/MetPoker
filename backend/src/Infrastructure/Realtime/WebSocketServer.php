@@ -183,7 +183,7 @@ final class WebSocketServer
         if ($type === 'room.sync.request') {
             Input::fields($payload, ['last_seen_version']);
             $seen = Input::integer($payload['last_seen_version'], 0, 1_000_000_000);
-            $this->sendProjection($peer, $this->authority->sync($peer->id(), $seen), $requestId);
+            $this->sendProjection($peer, $this->authority->sync($peer->id(), $seen, clientRequest: true), $requestId);
             return;
         }
         [$type, $payload] = self::canonical($message);

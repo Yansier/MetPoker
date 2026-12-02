@@ -76,9 +76,10 @@ final readonly class Recovery
                 $this->store->execute('DELETE FROM practice_stacks WHERE room_id=?', [$roomId]);
             }
             $this->store->execute("UPDATE room_seats SET status='vacated',ready=0,updated_at=? WHERE room_id=? AND status<>'vacated'", [$now, $roomId]);
-            $this->store->execute('DELETE FROM room_pending WHERE room_id=?', [$roomId]);
             $this->store->execute('DELETE FROM ws_tickets WHERE room_id=?', [$roomId]);
             $this->store->execute("UPDATE rooms SET status='closed',closing_requested=0,closed_at=?,version=version+1 WHERE id=?", [$now, $roomId]);
+            $version = $this->store->one('SELECT version FROM rooms WHERE id=?', [$roomId])['version'];
+            RoomService::discardPending($this->store, $roomId, $version);
             $this->store->execute('UPDATE request_dedup SET expires_at=? WHERE room_id=? AND expires_at>?', [$now + 86_400, $roomId, $now + 86_400]);
             $this->audit->record('system', null, 'room.recovered', 'room', $roomId);
         });

@@ -18,6 +18,8 @@ use MetPoker\Domain\Poker\Chip\ChipAmount;
 /** Persistent room commands. The authority owns the mailbox, real-time hand and notifications. */
 final class RoomService
 {
+    private const QUEUED_ADMISSION = '_admission_intent';
+
     public function __construct(
         private readonly Store $store,
         private readonly FundsService $funds,
@@ -110,21 +112,26 @@ final class RoomService
     public function snapshot(Principal $actor, string $roomId): array
     {
         $room = $this->assertAccess($actor, $roomId);
-        $seats = $this->seats($room['id']);
-        $seated = in_array($actor->playerId, array_column($seats, 'player_id'), true);
+        $public = $this->publicProjection($room);
+        $seated = in_array($actor->playerId, array_column($public['seats'], 'player_id'), true);
+        return [...$public, 'viewer_role' => $seated ? 'seated' : 'spectator', 'viewer_is_owner' => $this->isOwner($actor, $room)];
+    }
+
+    /** Public fields shared by authorized snapshots and replay batches. */
+    public function publicProjection(array $room): array
+    {
         return [
             ...$this->receipt($room, $room['status']),
             'code' => $room['code'], 'type' => $room['type'], 'status' => $room['status'],
             'config' => $room['config'], 'has_password' => $room['password_hash'] !== null,
-            'closing' => (bool) $room['closing_requested'], 'viewer_role' => $seated ? 'seated' : 'spectator',
-            'viewer_is_owner' => $this->isOwner($actor, $room),
+            'closing' => (bool) $room['closing_requested'],
             'owner_player_id' => $this->ownerPlayer($room),
             'seats' => array_map(static fn (array $seat): array => [
                 'seat_no' => $seat['seat_no'], 'player_id' => $seat['player_id'], 'kind' => $seat['kind'],
                 'display_name' => $seat['display_name'], 'difficulty' => $seat['difficulty'],
                 'ready' => $seat['ready'], 'status' => $seat['status'],
                 'stack' => $room['status'] === 'active' ? null : $seat['stack'],
-            ], $seats),
+            ], $this->seats($room['id'])),
         ];
     }
 
@@ -326,12 +333,12 @@ final class RoomService
         return $this->receipt($room, 'applied', ['ready' => $ready]);
     }
 
-    private function buy(Principal $actor, array $room, string $type, array $payload, string $requestId): array
+    private function buy(Principal $actor, array $room, string $type, array $payload, string $requestId, ?string $queuedOperation = null): array
     {
         $isBot = $type === 'room.bot.add';
         $playerId = $isBot ? $payload['player_id'] : $actor->playerId;
         $own = $this->seatForPlayer($room['id'], $playerId);
-        $isTopup = $type === 'room.buy_in' && $own !== null;
+        $isTopup = $queuedOperation === null ? $type === 'room.buy_in' && $own !== null : $queuedOperation === 'top_up';
         $available = $this->seats($room['id']);
         $seatNo = $isTopup ? $own['seat_no'] : ($payload['seat_no'] ?? $this->firstFreeSeat($room, $available));
         if (!is_int($seatNo) || $seatNo < 1 || $seatNo > $room['config']['max_seats']) {
@@ -365,11 +372,11 @@ final class RoomService
             }
             if ($target !== null) {
                 $this->markPending($room['id'], $target['seat_no']);
-                return $this->queue($actor, $room, $type, $payload + ['seat_no' => $seatNo], $requestId);
+                return $this->queue($actor, $room, $type, [...$payload, 'seat_no' => $seatNo], $requestId);
             }
         }
         if ($room['status'] === 'active') {
-            return $this->queue($actor, $room, $type, $payload + ['seat_no' => $seatNo], $requestId);
+            return $this->queue($actor, $room, $type, [...$payload, 'seat_no' => $seatNo], $requestId, $isTopup ? $own : null);
         }
 
         $now = $this->clock->now();
@@ -443,12 +450,20 @@ final class RoomService
             updated_at=excluded.updated_at', [$roomId, $playerId, $balance, $this->clock->now()]);
     }
 
-    private function queue(Principal $actor, array $room, string $type, array $payload, string $requestId): array
+    private function queue(Principal $actor, array $room, string $type, array $payload, string $requestId, ?array $admission = null): array
     {
         if ($this->store->one('SELECT COUNT(*) AS total FROM room_pending WHERE room_id=?', [$room['id']])['total'] >= 64) {
             throw new ApplicationError('ROOM_QUEUE_FULL', 409);
         }
         unset($payload['expected_version'], $payload['expected_room_version']);
+        if ($type === 'room.buy_in') {
+            if ($admission !== null && !is_int($admission['occupied_order'])) {
+                throw new ApplicationError('SEAT_ADMISSION_CHANGED', 409);
+            }
+            $payload[self::QUEUED_ADMISSION] = $admission === null
+                ? ['operation' => 'buy_in']
+                : ['operation' => 'top_up', 'occupied_order' => $admission['occupied_order']];
+        }
         $this->store->execute('INSERT INTO room_pending(room_id,principal_id,session_id,command,payload_json,request_id)
             VALUES (?,?,?,?,?,?)', [$room['id'], $actor->principalId, $actor->sessionId, $type, RoomConfig::encode($payload), $requestId]);
         return $this->receipt($this->bump($room['id']), 'queued');
@@ -583,11 +598,12 @@ final class RoomService
                 }
             }
             if ($room['closing_requested']) {
-                $this->store->execute('DELETE FROM room_pending WHERE room_id=?', [$roomId]);
                 $this->store->execute('DELETE FROM practice_stacks WHERE room_id=?', [$roomId]);
                 $this->store->execute("UPDATE rooms SET status='closed',closed_at=?,next_config_json=NULL WHERE id=?",
                     [$this->clock->now(), $roomId]);
-                return [...$this->receipt($this->bump($roomId), 'closed'), 'more' => false];
+                $closed = $this->bump($roomId);
+                self::discardPending($this->store, $roomId, $closed['version']);
+                return [...$this->receipt($closed, 'closed'), 'more' => false];
             }
 
             if ($this->applyBoundaryConfiguration($room, $handId)) {
@@ -676,9 +692,11 @@ final class RoomService
                     throw new ApplicationError('AUTH_REQUIRED', 401);
                 }
                 $payload = json_decode($pending['payload_json'], true, 8, JSON_THROW_ON_ERROR);
+                $operation = $pending['command'] === 'room.buy_in'
+                    ? $this->queuedTableOperation($room['id'], $actor->playerId, $payload) : null;
+                unset($payload[self::QUEUED_ADMISSION], $payload['replace_bot']);
                 $this->authorizeCommand($actor, $pending['command'], $room['id'], $payload);
-                unset($payload['replace_bot']);
-                return $this->buy($actor, $room, $pending['command'], $payload, $pending['request_id']);
+                return $this->buy($actor, $room, $pending['command'], $payload, $pending['request_id'], $operation);
             });
             $resolution = ['status' => 'applied', 'seat_no' => $result['seat_no']];
         } catch (ApplicationError $error) {
@@ -688,10 +706,46 @@ final class RoomService
             $resolution = ['status' => 'rejected', 'code' => $error->errorCode];
             $this->bump($room['id']);
         }
+        $room = $this->room($room['id']);
+        if ($pending['command'] === 'room.buy_in') {
+            $this->store->execute("UPDATE request_dedup SET response_json=?
+                WHERE room_id=? AND principal_id=? AND request_id=? AND json_extract(response_json,'$.outcome')='queued'", [
+                RoomConfig::encode($this->receipt($room, $resolution['status'], array_diff_key($resolution, ['status' => true]))),
+                $room['id'], $pending['principal_id'], $pending['request_id'],
+            ]);
+        }
         $this->store->execute('DELETE FROM room_pending WHERE seq=?', [$pending['seq']]);
-        return [...$this->receipt($this->room($room['id']), 'room.queue_resolved'), 'more' => true, 'queued_result' => [
+        return [...$this->receipt($room, 'room.queue_resolved'), 'more' => true, 'queued_result' => [
             'principal_id' => $pending['principal_id'], 'request_id' => $pending['request_id'], ...$resolution,
         ]];
+    }
+
+    private function queuedTableOperation(string $roomId, string $playerId, array $payload): string
+    {
+        $operation = $payload[self::QUEUED_ADMISSION]['operation'] ?? null;
+        $seat = $this->seatForPlayer($roomId, $playerId);
+        if ($operation === 'buy_in' && $seat === null) {
+            return $operation;
+        }
+        $order = $payload[self::QUEUED_ADMISSION]['occupied_order'] ?? null;
+        if ($operation === 'top_up' && is_int($order) && $seat !== null && $seat['status'] === 'occupied'
+            && $seat['seat_no'] === ($payload['seat_no'] ?? null) && $seat['occupied_order'] === $order) {
+            return $operation;
+        }
+        // v4 queue rows did not retain the admitted operation or its seat, so no safe inference is possible.
+        throw new ApplicationError('SEAT_ADMISSION_CHANGED', 409);
+    }
+
+    /** Called in the room-closing transaction after its final version has been assigned. */
+    public static function discardPending(Store $store, string $roomId, int $version): void
+    {
+        $store->execute("UPDATE request_dedup SET response_json=? WHERE room_id=?
+            AND json_extract(response_json,'$.outcome')='queued' AND EXISTS (
+                SELECT 1 FROM room_pending p WHERE p.room_id=request_dedup.room_id AND p.principal_id=request_dedup.principal_id
+                AND p.request_id=request_dedup.request_id AND p.command='room.buy_in'
+            )", [RoomConfig::encode(['room_id' => $roomId, 'state_version' => $version, 'outcome' => 'rejected',
+                'code' => 'ROOM_STATE_CONFLICT']), $roomId]);
+        $store->execute('DELETE FROM room_pending WHERE room_id=?', [$roomId]);
     }
 
     private function queuedActor(string $principalId, string $sessionId): ?Principal
