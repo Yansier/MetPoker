@@ -54,15 +54,16 @@ P 的成功房间查询、合法命令、已授权重放、游戏动作和主动
 | 方法与路径 | 权限 | 说明 |
 |---|---|---|
 | `POST /rooms` | P；练习房可 G | G 只能创建练习房并成为 guest owner；普通房 owner 必须为 P |
-| `GET /rooms/{id}` | P/G 且有邀请/密码权限 | 返回不含私牌的房间概要 |
+| `GET /rooms/{id}` | P/G 且有邀请/密码权限 | 返回不含私牌及个人历史净额的房间概要。在座申请人还收到自己的 `seat_generation`。 |
 | `PATCH /rooms/{id}` | O | 更新配置；响应标注 `effective_immediately` 或 `effective_next_hand` |
 | `POST /rooms/{id}/join` | P/G | 加入成员/旁观；普通房拒绝 G |
-| `POST /rooms/{id}/seats/{seat}/requests` | 具备入座资格的房间成员 P/G | 有访问权限的旁观者可申请入座。G 仅限练习房。手牌中排队 |
+| `POST /rooms/{id}/seats/{seat}/requests` | 具备入座资格的房间成员 P/G | 有入座权限的成员可申请。G 仅限练习房。手牌中排队。 |
+| `GET /rooms/{id}/seat-requests/{request_id}` | 申请主体本人 P/G | 返回 `room_id`、`state_version`、`outcome` 和适用的 `seat_no` 或 `code`。不授予房间读取或 WS 票据权限。 |
 | `DELETE /rooms/{id}/seats/{seat}` | Self 或 O 管理他人 | 请求离桌/踢出；公平相关操作延迟到手末 |
 | `POST /rooms/{id}/bots` | O | 添加启用机器人，手牌边界生效 |
 | `GET /rooms/{id}/bots` | O | 返回启用机器人的 `player_id`、`display_name`、`avatar`、`difficulty`、`available`。可用性会随有效占座和普通房最低买入而变动，添加仍以权威命令的结果为准。 |
 | `DELETE /rooms/{id}/bots/{player_id}` | O | 移除机器人，手牌边界生效 |
-| `POST /rooms/{id}/buy-ins` | P/Self 或 G/Self | P 普通房永久买入；P/G 练习房仅补临时筹码，永不触达钱包 |
+| `POST /rooms/{id}/buy-ins` | P/Self 或 G/Self | P 普通房永久买入。P/G 练习房仅使用临时筹码。追加表单 MUST 带创建表单时自己的 `expected_seat_generation`。 |
 | `POST /rooms/{id}/pause` | 当前唯一在座真人 P/G | 即时冻结当前手；旁观/未入座 owner 无权，房主暂停下一手使用配置命令 |
 | `POST /rooms/{id}/resume` | 发起/恢复该单真人暂停的在座 P/G | 恢复当前手；旁观者无权 |
 | `POST /rooms/{id}/close` | O/A | 正常关闭排队到当前手安全结算后；仅系统故障恢复能受审计作废，不得用关房撤销亏损 |
@@ -72,6 +73,10 @@ P 的成功房间查询、合法命令、已授权重放、游戏动作和主动
 实时动作不走 HTTP，统一使用 WS。房间密码只在 join 时验证，存储安全哈希，任何响应不返回密码/哈希。
 
 手中买入和追加可返回 `outcome: queued`。服务端在入队时确定资金操作类型。追加只适用于原入座代际。原入座失效或被另一席位关系替代时，请求终态为 `outcome: rejected`，原因 `code: SEAT_ADMISSION_CHANGED`。关房或恢复清理未执行请求时，拒绝原因为 `ROOM_STATE_CONFLICT`。原请求仍获授权时，终态重放沿用成功受理接口的 HTTP 200 状态，响应体给出 `applied` 或 `rejected`。重入座须使用新请求。
+
+服务端在写事务内核对 `expected_seat_generation` 与当前主体有效原席位。不匹配返回 409 `SEAT_ADMISSION_CHANGED`，资金与座位不变。关闭旁观的申请人可使用原 `request_id` 查询自己的 `queued`、`applied` 或 `rejected` 回执。无此回执、主体不同或已到期时返回 404。目标座位已被占用、关房或恢复清理拒绝时返回 `ROOM_STATE_CONFLICT`。查询不会提交新资金操作。
+
+房间可设置整数毫秒 `action_observation_ms`（0–2000，默认 1000）和 `settlement_display_ms`（0–8000，默认 4000）。当前手沿用开手节奏，手中变更在安全边界生效。暂停操作覆盖当前行动和尚有剩余时间的结算展示。
 
 ## 5. 玩家、钱包和历史
 

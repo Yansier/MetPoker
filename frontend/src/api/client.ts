@@ -18,6 +18,7 @@ const errors: Record<string, string> = {
   ILLEGAL_ACTION: '当前轮次不接受这个行动。',
   NOT_YOUR_TURN: '当前尚未轮到你。',
   ROOM_PAUSED: '当前手牌已暂停。',
+  TURN_NOT_OPEN: '行动观察时间尚未结束。',
   INSUFFICIENT_FUNDS: '可用筹码不足。',
   RATE_LIMITED: '操作过于频繁，请稍后再试。',
   DATABASE_BUSY: '服务正忙，可使用原请求重试。',

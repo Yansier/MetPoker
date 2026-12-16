@@ -115,7 +115,8 @@ async function clickAction(page: Page, names: RegExp[]) {
   return false
 }
 async function resolveHand(owner: Page, id: string, actors: Page[], names = [/^过牌$/, /^跟注 /, /^弃牌$/]) {
-  for (let i = 0; i < 58; ++i) {
+  const deadline = Date.now() + 45_000
+  while (Date.now() < deadline) {
     const state = await room(owner, id)
     if (state.hand?.phase === 'SETTLED') return state.hand
     for (const actor of actors) {
@@ -129,7 +130,17 @@ async function guest(browser: Browser, name: string) {
   const page = await pageFor(browser)
   await page.getByRole('button', { name: '游客', exact: true }).click()
   await page.getByLabel('昵称').fill(name)
-  await page.getByRole('button', { name: '以游客进入' }).click()
+  const enter = page.getByRole('button', { name: '以游客进入' })
+  const issued = page.waitForResponse(response => response.url().endsWith('/api/v1/guest-sessions') && response.request().method() === 'POST')
+  await enter.click()
+  const response = await issued
+  if (response.status() === 429) {
+    const seconds = Number(response.headers()['retry-after'])
+    expect(seconds).toBeGreaterThan(0)
+    expect(seconds).toBeLessThanOrEqual(60)
+    await new Promise(resolve => setTimeout(resolve, seconds * 1000 + 100))
+    await enter.click()
+  }
   await expect(page.getByRole('heading', { name: '游戏大厅' })).toBeVisible()
   return page
 }
@@ -407,4 +418,292 @@ test('关闭旁观后，受邀玩家可先申请入座再获得牌桌视图', as
   await expect.poll(async () => (await room(owner, id)).seats.some(seat => seat.seat_no === 2)).toBe(true)
   await cleanup(owner, id)
   await Promise.all([owner, visitor].map(page => page.context().close()))
+})
+
+test('3A.1 P2-01 普通加注范围不包括全押目标', async ({ browser }) => {
+  const owner = await guest(browser, 'Range host')
+  const peer = await guest(browser, 'Range peer')
+  const id = await create(owner, 'practice')
+  await join(peer, id)
+  await buy(owner, id, 1, 2000)
+  await buy(peer, id, 2, 2000)
+  await ready(owner, id)
+  await ready(peer, id)
+  const hand = (await room(owner, id)).hand!
+  const own = (await call<{ player_id: string }>(owner, '/guest-sessions/me')).player_id
+  const actor = hand.acting_player_id === own ? owner : peer
+  const slider = actor.getByRole('slider', { name: '本轮累计目标额' })
+  await expect(slider).toHaveAttribute('max', '1999', { timeout: 3000 })
+  await slider.focus()
+  await slider.press('End')
+  const target = actor.locator('input[name=target-amount]')
+  await expect(target).toHaveValue('1999')
+  await target.fill('2000')
+  await expect(actor.getByRole('button', { name: '加注', exact: true })).toBeDisabled()
+  await actor.getByRole('button', { name: '最小', exact: true }).click()
+  await expect(target).toHaveValue('200')
+  await actor.getByRole('button', { name: '全押', exact: true }).click()
+  const other = actor === owner ? peer : owner
+  await expect(other.getByRole('slider', { name: '本轮累计目标额' })).toHaveCount(0)
+  await expect(other.getByRole('button', { name: '全押', exact: true })).toBeVisible()
+  await other.getByRole('button', { name: '全押', exact: true }).click()
+  await expect.poll(async () => (await room(owner, id)).hand?.phase).toBe('SETTLED')
+  await cleanup(owner, id)
+  await Promise.all([owner, peer].map(page => page.context().close()))
+})
+
+test('3A.1 P2-02 当前桌栈在追加后与历史终局栈分离', async ({ browser }) => {
+  const owner = await guest(browser, 'Stack host')
+  const peer = await guest(browser, 'Stack peer')
+  const id = await create(owner, 'practice')
+  await join(peer, id)
+  await buy(owner, id, 1)
+  await buy(peer, id, 2)
+  await ready(owner, id)
+  await ready(peer, id)
+  const finished = await resolveHand(owner, id, [owner, peer], [/^弃牌$/])
+  const own = (await call<{ player_id: string }>(owner, '/guest-sessions/me')).player_id
+  const stack = finished.players.find(item => item.player_id === own)!.stack
+  await call(owner, endpoint(id) + '/buy-ins', 'POST', { amount: 1000 })
+  const format = (amount: number) => new Intl.NumberFormat('zh-CN').format(amount)
+  await expect(owner.locator('[data-seat-number="1"] .seat-stack')).toHaveText(format(stack + 1000), { timeout: 3000 })
+  await expect(owner.getByRole('region', { name: '本手结算' })).toContainText('终局 ' + format(stack))
+  await expect(owner.locator('.seat-markers .dealer')).toHaveCount(0)
+  await ready(owner, id)
+  await ready(peer, id)
+  await expect.poll(async () => (await room(owner, id)).hand?.hand_id).not.toBe(finished.hand_id)
+  const next = (await room(owner, id)).hand!.players.find(item => item.player_id === own)!
+  expect(next.stack + next.round_committed).toBe(stack + 1000)
+  await resolveHand(owner, id, [owner, peer], [/^弃牌$/])
+  await cleanup(owner, id)
+  await Promise.all([owner, peer].map(page => page.context().close()))
+})
+
+test('3A.1 P2-03 关闭旁观的排队入座刷新后可查询拒绝原因', async ({ browser }) => {
+  const owner = await guest(browser, 'Receipt host')
+  const peer = await guest(browser, 'Receipt peer')
+  const visitor = await guest(browser, 'Receipt visitor')
+  const id = await create(owner, 'practice', { max_seats: 3, allow_spectators: false })
+  await call(peer, endpoint(id) + '/join', 'POST', { spectator: false })
+  await buy(owner, id, 1)
+  await call(peer, endpoint(id) + '/seats/2/requests', 'POST', { amount: 5000 })
+  await openRoom(peer, id)
+  await ready(owner, id)
+  await ready(peer, id)
+  await expect.poll(async () => (await room(owner, id)).status).toBe('active')
+  await visitor.goto(endpoint(id))
+  await visitor.getByLabel('先旁观').uncheck()
+  await visitor.getByRole('button', { name: '加入房间' }).click()
+  await visitor.getByLabel('选择座位').selectOption('3')
+  await visitor.getByRole('button', { name: '申请入座' }).click()
+  await expect(visitor.getByRole('button', { name: '检查入座结果' })).toBeVisible()
+  await visitor.reload()
+  await expect(visitor.getByRole('button', { name: '检查入座结果' })).toBeVisible({ timeout: 3000 })
+  await expect(visitor.getByRole('region', { name: '牌桌' })).toHaveCount(0)
+  const request = await visitor.evaluate(() => Object.keys(sessionStorage).find(key => key.startsWith('metpoker.admission:')))
+  const requestId = await visitor.evaluate(key => JSON.parse(sessionStorage.getItem(key!)!).spec.id, request)
+  const receiptPath = endpoint(id) + '/seat-requests/' + requestId
+  expect((await call(visitor, receiptPath)).outcome).toBe('queued')
+  await call(owner, receiptPath, 'GET', undefined, { status: 404 })
+  await call(owner, endpoint(id) + '/close', 'POST')
+  await expect.poll(async () => await clickAction(owner, [/^弃牌$/]) || await clickAction(peer, [/^弃牌$/])).toBe(true)
+  await expect.poll(async () => (await room(owner, id)).status).toBe('closed')
+  await visitor.getByRole('button', { name: '检查入座结果' }).click()
+  await expect(visitor.getByRole('alert')).toContainText('申请已拒绝')
+  await Promise.all([owner, peer, visitor].map(page => page.context().close()))
+})
+
+test('3A.1 P2-04 观察者状态使旧追加表单失效', async ({ browser }) => {
+  const owner = await guest(browser, 'Admission host')
+  const peer = await guest(browser, 'Admission peer')
+  const id = await create(owner, 'practice')
+  await join(peer, id)
+  await buy(owner, id, 1)
+  await buy(peer, id, 2)
+  const generation = (await room(peer, id)).seat_generation!
+  await peer.getByRole('button', { name: '补充临时筹码' }).click()
+  await peer.locator('input[name=buy-amount]').fill('2000')
+  await peer.getByRole('button', { name: '离桌', exact: true }).click()
+  await expect.poll(async () => (await room(peer, id)).viewer_role).toBe('spectator')
+  await expect(peer.getByRole('button', { name: '确认追加' })).toHaveCount(0, { timeout: 3000 })
+  await buy(peer, id, 2)
+  await expect(peer.getByRole('button', { name: '确认追加' })).toHaveCount(0)
+  expect((await room(peer, id)).seat_generation).not.toBe(generation)
+  await call(peer, endpoint(id) + '/buy-ins', 'POST', { amount: 2000, expected_seat_generation: generation }, { status: 409 })
+  expect((await room(peer, id)).seats.find(seat => seat.seat_no === 2)?.stack).toBe(5000)
+  await cleanup(owner, id)
+  await Promise.all([owner, peer].map(page => page.context().close()))
+})
+
+test('3A.1 关闭旁观时两人竞争排队座位，终态只对各自申请人有效', async ({ browser }) => {
+  const owner = await pageFor(browser, state())
+  const peer = await pageFor(browser, await userFrom(owner))
+  const first = await pageFor(browser, await userFrom(owner))
+  const second = await pageFor(browser, await userFrom(owner))
+  const openingFirst = (await authWallet(first)).wallet.balance
+  const openingSecond = (await authWallet(second)).wallet.balance
+  const id = await create(owner, 'normal', { max_seats: 3, allow_spectators: false })
+  await call(peer, endpoint(id) + '/join', 'POST', { spectator: false })
+  await buy(owner, id, 1)
+  await call(peer, endpoint(id) + '/seats/2/requests', 'POST', { amount: 5000 })
+  await openRoom(peer, id)
+  await ready(owner, id)
+  await ready(peer, id)
+  await expect.poll(async () => (await room(owner, id)).status).toBe('active')
+  const path = endpoint(id) + '/seats/3/requests'
+  const firstId = randomUUID(), secondId = randomUUID()
+  for (const [page, requestId] of [[first, firstId], [second, secondId]] as const) {
+    await call(page, endpoint(id) + '/join', 'POST', { spectator: false })
+    expect((await call(page, path, 'POST', { amount: 3000 }, { id: requestId })).outcome).toBe('queued')
+    await call(page, endpoint(id), 'GET', undefined, { status: 403 })
+  }
+  await resolveHand(owner, id, [owner, peer], [/^弃牌$/])
+  const firstReceipt = endpoint(id) + '/seat-requests/' + firstId
+  const secondReceipt = endpoint(id) + '/seat-requests/' + secondId
+  await expect.poll(async () => (await call(first, firstReceipt)).outcome).toBe('applied')
+  await expect.poll(async () => (await call(second, secondReceipt)).code).toBe('ROOM_STATE_CONFLICT')
+  expect(await call(first, path, 'POST', { amount: 3000 }, { id: firstId })).toEqual(await call(first, firstReceipt))
+  expect(await call(second, secondReceipt)).toMatchObject({ outcome: 'rejected' })
+  expect((await room(owner, id)).seats.find(seat => seat.seat_no === 3)?.stack).toBe(3000)
+  expect((await authWallet(first)).wallet.balance).toBe(openingFirst - 3000)
+  expect((await authWallet(second)).wallet.balance).toBe(openingSecond)
+  await call(second, firstReceipt, 'GET', undefined, { status: 404 })
+  await call(second, endpoint(id) + '/ws-tickets', 'POST', {}, { status: 403 })
+  await cleanup(owner, id)
+  await Promise.all([owner, peer, first, second].map(page => page.context().close()))
+})
+
+test('3A.1 普通房自动填充等真人确认入座，优先指定难度', async ({ browser }) => {
+  const owner = await pageFor(browser, state())
+  const wallet = (await authWallet(owner)).wallet
+  await owner.getByRole('button', { name: '创建普通房', exact: true }).click()
+  await owner.getByLabel('座位数').selectOption('3')
+  await owner.getByLabel('使用机器人自动填充剩余座位').check()
+  await owner.getByLabel('难度策略').selectOption('hard')
+  await owner.getByRole('button', { name: '创建并进入房间' }).click()
+  await expect(owner.getByText('实时已连接')).toBeVisible()
+  const id = owner.url().split('/').at(-1)!
+  expect((await room(owner, id)).seats).toEqual([])
+  expect((await authWallet(owner)).wallet).toEqual(wallet)
+  await owner.getByRole('button', { name: '入座 2 号位' }).click()
+  await owner.locator('input[name=buy-amount]').fill('5000')
+  await owner.getByRole('button', { name: '确认入座' }).click()
+  await expect(owner.getByText('机器人填充：入座 2 · 排队 0 · 未填充 0。请准备开始。')).toBeVisible()
+  const seated = (await room(owner, id)).seats
+  expect(seated.map(seat => [seat.seat_no, seat.kind, seat.difficulty])).toEqual([[1, 'bot', 'hard'], [2, 'human', null], [3, 'bot', 'hard']])
+  expect((await authWallet(owner)).wallet.balance).toBe(wallet.balance - 5000)
+  await call(owner, endpoint(id) + '/bots/' + seated[0].player_id, 'DELETE')
+  await expect.poll(async () => (await room(owner, id)).seats.length).toBe(2)
+  await owner.reload()
+  await expect(owner.getByText('实时已连接')).toBeVisible()
+  expect((await room(owner, id)).seats.length).toBe(2)
+  await cleanup(owner, id)
+  await owner.context().close()
+})
+
+test('3A.1 快捷填充在机器人不足时返回部分结果，并保留真人座位', async ({ browser }) => {
+  const reserving = await guest(browser, 'Bot reservation')
+  const owner = await guest(browser, 'Quick host')
+  const id = await create(owner, 'practice', { max_seats: 6 })
+  const directory = await call<{ items: { available: boolean }[] }>(owner, endpoint(id) + '/bots')
+  let reserveCount = directory.items.filter(bot => bot.available).length - 2
+  expect(reserveCount).toBeGreaterThan(0)
+  const reservations: string[] = []
+  while (reserveCount > 0) {
+    const reserved = await create(reserving, 'practice', { max_seats: 9 })
+    reservations.push(reserved)
+    const count = Math.min(8, reserveCount)
+    for (let seat = 1; seat <= count; ++seat) await addBot(reserving, reserved, seat)
+    reserveCount -= count
+  }
+  await owner.getByRole('button', { name: '填满机器人' }).click()
+  await owner.getByLabel('难度策略').selectOption('easy')
+  await owner.getByRole('button', { name: '填充 5 个空座' }).click()
+  await expect(owner.getByText(/机器人填充：入座 2 · 排队 0 · 未填充 3/)).toBeVisible()
+  expect(new Set((await room(owner, id)).seats.map(seat => seat.player_id)).size).toBe(2)
+  await owner.getByRole('button', { name: '入座 6 号位' }).click()
+  await owner.getByRole('button', { name: '确认入座' }).click()
+  await expect.poll(async () => (await room(owner, id)).viewer_role).toBe('seated')
+  await cleanup(owner, id)
+  for (const reserved of reservations) await cleanup(reserving, reserved)
+  await Promise.all([owner, reserving].map(page => page.context().close()))
+})
+
+test('3A.1 观察窗口、公开行动、净额与音效失败后的重连', async ({ browser }) => {
+  const owner = await guest(browser, 'Pace host')
+  const peer = await guest(browser, 'Pace peer')
+  await owner.route('**/*.ogg*', route => route.abort())
+  await owner.addInitScript(() => {
+    const audio = AudioContext.prototype.createOscillator
+    const counter = { tones: 0 }
+    Object.defineProperty(window, '__testAudio', { value: counter })
+    AudioContext.prototype.createOscillator = function () { ++counter.tones; return audio.call(this) }
+  })
+  const id = await create(owner, 'practice', { action_observation_ms: 2000, settlement_display_ms: 4000 })
+  await owner.bringToFront()
+  const audio = owner.getByRole('checkbox', { name: '游戏音效' })
+  await expect(owner.getByRole('slider', { name: '游戏音量' })).toHaveValue('35')
+  await audio.uncheck()
+  await expect(owner.getByRole('slider', { name: '游戏音量' })).toBeDisabled()
+  await audio.check()
+  await owner.getByRole('slider', { name: '游戏音量' }).focus()
+  await owner.getByRole('slider', { name: '游戏音量' }).press('ArrowRight')
+  await join(peer, id)
+  await buy(owner, id, 1)
+  await buy(peer, id, 2)
+  await ready(owner, id)
+  await ready(peer, id)
+  const first = (await room(owner, id)).hand!
+  const own = (await call<{ player_id: string }>(owner, '/guest-sessions/me')).player_id
+  const [current, next] = first.acting_player_id === own ? [owner, peer] : [peer, owner]
+  await current.getByRole('button', { name: '加注', exact: true }).click()
+  await expect(next.getByRole('heading', { name: '观察上一行动' })).toBeVisible()
+  await expect(next.getByRole('button', { name: '弃牌', exact: true })).toBeDisabled()
+  await expect(next.locator('.seat-action')).toHaveText('加注至 200')
+  await expect(next.getByLabel('剩余行动时间')).toHaveText('50 s')
+  const observing = (await room(next, id)).hand!
+  const result = await next.evaluate(({ id, handId, turnId, generation }) => new Promise<string>((done, fail) => {
+    const socket = (window as unknown as { __testSockets: WebSocket[] }).__testSockets.at(-1)!
+    const request = crypto.randomUUID()
+    const timeout = setTimeout(() => fail(new Error('No action receipt')), 3000)
+    const listen = (message: MessageEvent) => {
+      const frame = JSON.parse(message.data)
+      if (frame.request_id !== request) return
+      clearTimeout(timeout)
+      socket.removeEventListener('message', listen)
+      done(frame.payload.code ?? frame.type)
+    }
+    socket.addEventListener('message', listen)
+    socket.send(JSON.stringify({ type: 'game.action', request_id: request, room_id: id, hand_id: handId,
+      turn_id: turnId, payload: { action: 'fold', timer_generation: generation } }))
+  }), { id, handId: observing.hand_id, turnId: observing.turn_id, generation: observing.timer_generation })
+  expect(result).toBe('TURN_NOT_OPEN')
+  await next.getByRole('button', { name: '弃牌', exact: true }).click()
+  await expect(owner.getByRole('status', { name: '本手个人结果' })).toContainText('底池奖励')
+  await owner.getByText('游戏记录', { exact: true }).click()
+  const log = owner.getByRole('group', { name: '房间游戏记录' })
+  await expect(log).toContainText('加注至 200（投入 150）')
+  await expect(log).toContainText('未跟注退还 100')
+  const hand = (await room(owner, id)).hand!
+  const net = hand.players.find(player => player.player_id === own)!.stack - 5000
+  await expect(log).toContainText('净盈亏 ' + (net > 0 ? '+' : '−') + Math.abs(net))
+  const count = () => owner.evaluate(() => (window as unknown as { __testAudio: { tones: number } }).__testAudio.tones)
+  const before = await count()
+  const sockets = () => owner.evaluate(() => (window as unknown as { __testSockets: WebSocket[] }).__testSockets.length)
+  const prior = await sockets()
+  await owner.evaluate(() => (window as unknown as { __testSockets: WebSocket[] }).__testSockets.at(-1)?.close())
+  await expect.poll(sockets).toBeGreaterThan(prior)
+  await expect(owner.getByText('实时已连接')).toBeVisible()
+  expect(await count()).toBe(before)
+  await expect(owner.getByRole('status', { name: '本手个人结果' })).toHaveCount(0)
+  await owner.setViewportSize({ width: 360, height: 800 })
+  await expect(owner.getByRole('region', { name: '行动区' })).toBeVisible()
+  expect(await owner.evaluate(() => document.documentElement.scrollWidth)).toBe(360)
+  await owner.reload()
+  await expect(owner.getByText('实时已连接')).toBeVisible()
+  await expect(owner.getByRole('slider', { name: '游戏音量' })).toHaveValue('36')
+  expect(await count()).toBe(0)
+  expect(faults.get(owner)).toEqual([])
+  await cleanup(owner, id)
+  await Promise.all([owner, peer].map(page => page.context().close()))
 })

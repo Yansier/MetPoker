@@ -93,6 +93,7 @@ final class RealtimeGameTest extends TestCase
         self::assertSame($version + 2, $this->commit($first)['state_version']);
 
         $secondTurn = $this->game->turnTask('formal');
+        $this->time += 1_000;
         $second = $this->action('formal', $players[1], 'call', $connected);
         $firstAttempt = $this->forcedRollback($second);
         ($second->onBusy)();
@@ -159,6 +160,116 @@ final class RealtimeGameTest extends TestCase
         self::assertSame($ledger, $this->store->all('SELECT * FROM ledger_transactions'));
         self::assertSame($stats, $this->store->all('SELECT * FROM player_stats'));
         self::assertSame([], $this->store->all('SELECT id FROM hands'));
+    }
+
+    public function testLegacyRoomUsesObservationAndFullHumanClockBeforeTheNextAction(): void
+    {
+        $players = [$this->owner, $this->register('pace_peer')];
+        $connected = array_column($players, 'player_id');
+        $this->room('pace', 'practice', $players);
+        self::assertSame(1_000, $this->rooms->room('pace')['config']['action_observation_ms']);
+        self::assertSame(4_000, $this->rooms->room('pace')['config']['settlement_display_ms']);
+        $this->commit($this->game->prepareStart('pace', $connected));
+        $this->commit($this->action('pace', $players[0], 'raise', $connected, 200));
+        $task = $this->game->turnTask('pace');
+        self::assertSame($this->time + 31_000, $task['deadline_ms']);
+        $projection = $this->game->projection('pace', $connected[1]);
+        self::assertSame(1_000, $projection['action_available_in_ms']);
+        self::assertSame(30_000, $projection['remaining_ms']);
+        $this->time += 999;
+        try {
+            $this->action('pace', $players[1], 'fold', $connected);
+            self::fail('The next player acted before the observation ended.');
+        } catch (ApplicationError $error) {
+            self::assertSame('TURN_NOT_OPEN', $error->errorCode);
+        }
+        self::assertSame(30_000, $this->game->projection('pace', $connected[1])['remaining_ms']);
+        ++$this->time;
+        $this->commit($this->action('pace', $players[1], 'fold', $connected));
+        $hand = $this->game->projection('pace', null);
+        self::assertSame('SETTLED', $hand['phase']);
+        self::assertSame(4_000, $hand['settlement_remaining_ms']);
+        self::assertSame(['hand_started','blind','blind','action','action','return','award','settled'],
+            array_column($this->game->records('pace', null)['hand_events'], 'type'));
+        $this->time += 3_999;
+        self::assertNull($this->game->prepareStart('pace', $connected));
+        ++$this->time;
+        $this->store->execute('UPDATE rooms SET config_json=? WHERE id=?', ['{"settlement_display_ms":0}', 'pace']);
+        $this->commit($this->game->prepareStart('pace', $connected));
+        $this->commit($this->action('pace', $players[1], 'fold', $connected));
+        self::assertSame(0, $this->game->projection('pace', null)['settlement_remaining_ms']);
+        $this->time += 999;
+        self::assertNull($this->game->prepareStart('pace', $connected));
+        ++$this->time;
+        self::assertInstanceOf(PreparedCommand::class, $this->game->prepareStart('pace', $connected));
+    }
+
+    public function testBotThinkTimeOverlapsObservationAndBothFreezeOnPause(): void
+    {
+        $human = $this->owner['player_id'];
+        $this->room('freeze', 'practice', [$this->owner, $this->bot()]);
+        $this->commit($this->game->prepareStart('freeze', [$human]));
+        $this->commit($this->action('freeze', $this->owner, 'raise', [$human], 200));
+        $bot = $this->game->turnTask('freeze');
+        self::assertSame($this->time + 3_000, $bot['deadline_ms']);
+        $this->time += 250;
+        $this->commit($this->game->prepareCommand($this->principal($this->owner), 'room.pause', 'freeze', [], 'pause', [$human]));
+        $this->time += 8_000;
+        self::assertSame(750, $this->game->projection('freeze', null)['action_available_in_ms']);
+        self::assertNull($this->game->prepareTurnTask('freeze', $bot));
+        $this->commit($this->game->prepareCommand($this->principal($this->owner), 'room.resume', 'freeze', [], 'resume', [$human]));
+        self::assertSame($this->time + 2_750, $this->game->turnTask('freeze')['deadline_ms']);
+    }
+
+    public function testSettlementPresentationCanPauseWithoutExtendingTheDisconnectGrace(): void
+    {
+        $human = $this->owner['player_id'];
+        $this->room('display', 'practice', [$this->owner, $this->bot()]);
+        $this->commit($this->game->prepareStart('display', [$human]));
+        $this->commit($this->action('display', $this->owner, 'fold', [$human]));
+        $settled = $this->game->projection('display', null)['hand_id'];
+        $this->time += 1_000;
+        $this->commit($this->game->prepareCommand($this->principal($this->owner), 'room.pause', 'display', [], 'pause', [$human]));
+        $this->time += 5_000;
+        self::assertSame(3_000, $this->game->projection('display', null)['settlement_remaining_ms']);
+        $this->commit($this->game->prepareCommand($this->principal($this->owner), 'room.resume', 'display', [], 'resume', [$human]));
+        $this->time += 500;
+        self::assertSame(2_500, $this->game->projection('display', null)['settlement_remaining_ms']);
+        $until = $this->time + 120_000;
+        $this->commit($this->game->connectionChanged('display', [], [$human => $until]));
+        $this->time = $until - 1;
+        self::assertSame(2_500, $this->game->projection('display', null)['settlement_remaining_ms']);
+        self::assertNull($this->game->prepareTick('display', []));
+        ++$this->time;
+        $this->commit($this->game->prepareTick('display', []));
+        self::assertSame('pending_leave', $this->rooms->seats('display')[0]['status']);
+        self::assertSame($settled, $this->game->projection('display', null)['hand_id']);
+        self::assertSame(0, $this->game->projection('display', null)['settlement_remaining_ms']);
+        self::assertCount(1, $this->game->records('display', $human)['recent_hands']);
+    }
+
+    public function testRecentRecordsAreBoundedAndPersonalResultsUseNetOpeningStack(): void
+    {
+        $players = [$this->owner, $this->register('records_peer')];
+        $connected = array_column($players, 'player_id');
+        $this->room('records', 'normal', $players);
+        $ids = [];
+        for ($i = 0; $i < 22; ++$i) {
+            $id = $this->commit($this->game->prepareStart('records', $connected))['hand_id'];
+            $actor = $this->game->turnTask('records')['acting_player_id'] === $connected[0] ? 0 : 1;
+            $opening = $this->rooms->seats('records')[$actor]['stack'];
+            $this->commit($this->action('records', $players[$actor], 'fold', $connected));
+            $personal = $this->game->records('records', $connected[$actor])['recent_hands'];
+            self::assertSame(['net_game_profit' => $this->rooms->seats('records')[$actor]['stack'] - $opening, 'pot_awarded' => 0],
+                $personal[array_key_last($personal)]['personal']);
+            $ids[] = $id;
+            $this->time += 4_000;
+        }
+        $public = $this->game->records('records', null);
+        self::assertSame(array_slice($ids, -20), array_column($public['recent_hands'], 'hand_id'));
+        self::assertSame([], array_column($public['recent_hands'], 'personal'));
+        self::assertStringNotContainsString('hole_cards', json_encode($public, JSON_THROW_ON_ERROR));
+        self::assertNotContains('reveal', array_column($public['hand_events'], 'type'));
     }
 
     public function testSingleHumanPauseKeepsBothCausesAndResumesWithoutOldTask(): void
@@ -302,10 +413,10 @@ final class RealtimeGameTest extends TestCase
         return $result;
     }
 
-    private function action(string $room, array $player, string $action, array $connected): PreparedCommand
+    private function action(string $room, array $player, string $action, array $connected, ?int $target = null): PreparedCommand
     {
         return $this->game->prepareCommand($this->principal($player), 'game.action', $room,
-            [...$this->game->turnTask($room), 'action' => $action], 'action-id', $connected);
+            [...$this->game->turnTask($room), 'action' => $action, 'target_round_total' => $target], 'action-id', $connected);
     }
 
     private function principal(array $player): Principal

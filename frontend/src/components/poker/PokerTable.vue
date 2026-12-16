@@ -3,14 +3,18 @@ import { computed } from 'vue'
 import PokerCard from './PokerCard.vue'
 import type { Room } from '../../types'
 import { chips, difficultyLabels, phaseLabels, seatLayout } from '../../utils/poker'
+import { eventText, seatActions } from '../../utils/handRecords'
 
-const props = defineProps<{ room: Room; player: string; animate: boolean; ready: boolean }>()
+const props = defineProps<{ room: Room; player: string; animate: boolean; ready: boolean; observing?: boolean }>()
 const emit = defineEmits<{ seat: [number, boolean] }>()
+const activeHand = computed(() => props.room.hand?.end_reason ? null : props.room.hand)
+const labels = computed(() => seatActions(props.room.hand_events, props.room.hand?.phase ?? '', props.observing === true))
+const lastAction = computed(() => props.room.hand_events.slice().reverse().find(event => event.type === 'action'))
 const layout = computed(() => seatLayout(props.room.config.max_seats,
   props.room.seats.find(seat => seat.player_id === props.player)?.seat_no))
 const seats = computed(() => layout.value.map(position => {
   const seat = props.room.seats.find(item => item.seat_no === position.seat)
-  const hand = props.room.hand
+  const hand = activeHand.value
   const live = hand?.players.find(item => item.player_id === seat?.player_id)
   const self = seat?.player_id === props.player
   const cards = self ? hand?.hole_cards ?? hand?.public_revealed_cards[props.player]
@@ -19,7 +23,7 @@ const seats = computed(() => layout.value.map(position => {
 }))
 function nameOf(id: string) {
   const seat = props.room.seats.find(candidate => candidate.player_id === id)
-  return seat?.display_name ?? (id === props.player ? '你' : '已离座玩家')
+  return props.room.hand_names[id] ?? seat?.display_name ?? (id === props.player ? '你' : '已离座玩家')
 }
 </script>
 
@@ -29,6 +33,7 @@ function nameOf(id: string) {
       <div class="table-rail" aria-hidden="true"></div>
       <div class="felt-center">
         <div class="table-round">{{ room.hand ? phaseLabels[room.hand.phase.toLowerCase()] ?? room.hand.phase : '等待开局' }}</div>
+        <div v-if="room.hand?.end_reason && observing && lastAction" class="table-round fine table-last-action" :title="eventText(lastAction, nameOf)">{{ eventText(lastAction, nameOf) }}</div>
         <div class="community-cards" aria-label="公共牌">
           <PokerCard v-for="index in 5" :key="(room.hand?.hand_id ?? '-') + ':' + index + ':' + (room.hand?.board[index - 1] ?? '-')" :code="room.hand?.board[index - 1]" slot />
         </div>
@@ -50,7 +55,8 @@ function nameOf(id: string) {
             </span>
             <span class="seat-stack">{{ entry.live || entry.occupant.stack !== null ? chips(entry.live?.stack ?? entry.occupant.stack ?? 0) : '—' }}</span>
             <span class="seat-status">
-              <span v-if="entry.live?.folded">已弃牌</span>
+              <span v-if="entry.live && labels[entry.occupant.player_id]" class="seat-action" :title="labels[entry.occupant.player_id]">{{ labels[entry.occupant.player_id] }}</span>
+              <span v-else-if="entry.live?.folded">已弃牌</span>
               <span v-else-if="entry.live?.all_in">已全押</span>
               <span v-else-if="entry.occupant.status === 'pending_leave'">待离桌</span>
               <span v-else-if="entry.occupant.player_id === room.hand?.acting_player_id">{{ room.hand.paused ? '暂停' : '行动中' }}</span>
@@ -58,9 +64,9 @@ function nameOf(id: string) {
             </span>
           </div>
           <div class="seat-markers">
-            <span v-if="room.hand?.button_seat === entry.seat" class="dealer" title="庄家">D</span>
-            <span v-if="room.hand?.small_blind_player_id === entry.occupant.player_id" class="blind" title="小盲">SB</span>
-            <span v-if="room.hand?.big_blind_player_id === entry.occupant.player_id" class="blind" title="大盲">BB</span>
+            <span v-if="entry.live && activeHand?.button_seat === entry.seat" class="dealer" title="庄家">D</span>
+            <span v-if="activeHand?.small_blind_player_id === entry.occupant.player_id" class="blind" title="小盲">SB</span>
+            <span v-if="activeHand?.big_blind_player_id === entry.occupant.player_id" class="blind" title="大盲">BB</span>
             <span v-if="entry.live?.round_committed" class="committed" :key="entry.live.round_committed"><i class="chip-icon" aria-hidden="true"></i>{{ chips(entry.live.round_committed) }}</span>
           </div>
         </template>
@@ -79,6 +85,11 @@ function nameOf(id: string) {
       <span v-if="Object.keys(pot.awards).length > 1" class="pill">平分</span>
       <span v-for="(amount, id) in pot.awards" :key="id">{{ nameOf(String(id)) }} 获奖 {{ chips(amount) }}</span>
     </div>
-    <div class="final-stacks fine muted"><span v-for="player in room.hand.players" :key="player.player_id">{{ nameOf(player.player_id) }} · 终局 {{ chips(player.stack) }}</span></div>
+    <div class="final-stacks fine muted"><span v-for="player in room.hand.players" :key="player.player_id">
+      {{ nameOf(player.player_id) }} · 终局 {{ chips(player.stack) }}
+      <span v-if="room.hand.public_revealed_cards[player.player_id]" class="showdown-cards">
+        <PokerCard v-for="card in room.hand.public_revealed_cards[player.player_id]" :key="card" :code="card" />
+      </span>
+    </span></div>
   </section>
 </template>

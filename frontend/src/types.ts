@@ -8,6 +8,8 @@ export type Options = {
   default_buy_in: number
   max_buy_in: number
   action_seconds: number
+  action_observation_ms: number
+  settlement_display_ms: number
   allow_spectators: boolean
   auto_next_hand: boolean
   pause_next_hand: boolean
@@ -50,6 +52,8 @@ export type Hand = {
   duration_ms: number
   remaining_ms: number | null
   deadline: string | null
+  action_available_in_ms: number
+  settlement_remaining_ms: number
   paused: boolean
   pause_reasons: string[]
   phase: string
@@ -84,8 +88,29 @@ export type Room = {
   owner_player_id: string | null
   viewer_role: 'seated' | 'spectator'
   viewer_is_owner: boolean
+  seat_generation?: number
   hand: Hand | null
   queued_results: QueuedResult[]
+  hand_events: TableEvent[]
+  hand_names: Record<string, string>
+  recent_hands: HandSummary[]
 }
 export type DirectoryBot = { player_id: string; display_name: string; difficulty: string; available: boolean }
 export type Receipt = { room_id: string; state_version: number; outcome: string; code?: string }
+
+export type TableAction = {
+  type: 'action'; player_id: string; phase: string; action: Action; committed: number; round_total: number
+  source: 'player' | 'bot' | 'timeout' | 'safety'
+}
+export type TableEvent = { seq: number } & (TableAction
+  | { type: 'hand_started' }
+  | { type: 'blind'; player_id: string; blind: 'small_blind' | 'big_blind'; amount: number }
+  | { type: 'board'; phase: string; cards: string[] }
+  | { type: 'return'; player_id: string; amount: number }
+  | { type: 'reveal'; cards_by_player: Record<string, string[]> }
+  | { type: 'award'; pot_no: number; amount: number; awards: Record<string, number> }
+  | { type: 'settled'; reason: string })
+export type PersonalResult = { net_game_profit: number; pot_awarded: number }
+export type HandSummary = {
+  hand_id: string; status: 'settled'; reason: string; awards: { name: string; amount: number }[]; personal?: PersonalResult
+}

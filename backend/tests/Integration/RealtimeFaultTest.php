@@ -186,6 +186,40 @@ final class RealtimeFaultTest extends TestCase
         self::assertSame([100_000, 100_000], $this->wallets());
     }
 
+    public function testRestartRejectsAnUnappliedSeatReceiptWithoutGrantingSpectatorAccess(): void
+    {
+        $password = bin2hex(random_bytes(16));
+        ($this->services->identity->prepareRegistration('fault_applicant', 'Fault Applicant', $password))();
+        $http = $this->launchHttp();
+        $first = $this->launchWorker();
+        $authority = $this->awaitAuthority();
+        [$room, $clients] = $this->createReadyTable($http, allowSpectators: false);
+        $this->awaitHand($room, reset($this->sockets));
+        $applicant = new WireHttpClient($this->httpPort, $this->origin);
+        self::assertSame(200, $applicant->login('fault_applicant', $password)['status']);
+        $path = '/rooms/' . $room;
+        self::assertSame(200, $applicant->request('POST', $path . '/join', ['spectator' => false])['status']);
+        self::assertSame(403, $applicant->request('GET', $path)['status']);
+        $request = 'seat-before-recovery';
+        $receipt = $path . '/seat-requests/' . $request;
+        self::assertSame('queued', $applicant->request('POST', $path . '/seats/3/requests', ['amount' => 5_000], $request)['data']['outcome']);
+        self::assertSame('queued', $applicant->request('GET', $receipt)['data']['outcome']);
+        self::assertSame(404, $clients[0]->request('GET', $receipt)['status']);
+
+        $this->terminate($first, $authority['pid']);
+        $this->launchWorker();
+        $this->awaitAuthority();
+        $rejected = $applicant->request('GET', $receipt);
+        self::assertSame(200, $rejected['status']);
+        self::assertSame('rejected', $rejected['data']['outcome']);
+        self::assertSame('ROOM_STATE_CONFLICT', $rejected['data']['code']);
+        self::assertSame(['room_id', 'state_version', 'outcome', 'code'], array_keys($rejected['data']));
+        self::assertSame($rejected['data'], $applicant->request('GET', $receipt)['data']);
+        self::assertSame([100_000, 100_000, 100_000], $this->wallets());
+        self::assertSame(0, $this->services->funds->verifyAccounting()['escrow_total']);
+        self::assertSame('VOIDED', $this->hand($room)['status']);
+    }
+
     public function testIndependentSqliteWriterDoesNotBlockHeartbeatOrReadBeforeTerminalRetry(): void
     {
         $http = $this->launchHttp();
@@ -319,7 +353,7 @@ final class RealtimeFaultTest extends TestCase
         }, 'independent process reached the fault checkpoint');
     }
 
-    private function createReadyTable(int $http): array
+    private function createReadyTable(int $http, bool $allowSpectators = true): array
     {
         self::assertTrue(proc_get_status($this->processes[$http])['running']);
         $clients = [];
@@ -328,7 +362,7 @@ final class RealtimeFaultTest extends TestCase
             self::assertSame(200, $client->login($name, $password)['status']);
             $clients[] = $client;
         }
-        $created = $clients[0]->request('POST', '/rooms', ['type' => 'normal', 'auto_next_hand' => false]);
+        $created = $clients[0]->request('POST', '/rooms', ['type' => 'normal', 'auto_next_hand' => false, 'allow_spectators' => $allowSpectators]);
         self::assertSame(201, $created['status']);
         $room = $created['data']['room_id'];
         self::assertSame(200, $clients[1]->request('POST', '/rooms/' . $room . '/join', [])['status']);

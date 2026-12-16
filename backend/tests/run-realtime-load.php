@@ -221,6 +221,7 @@ final class RealtimeLoad
                 $hand = $room['hand'];
                 $player = $hand['acting_player_id'] ?? null;
                 if (!is_string($player) || !isset($this->clients[$player]) || !isset($room['legal'][$player]) || ($hand['paused'] ?? false)
+                    || self::now() < ($room['action_opens'] ?? 0)
                     || !isset($hand['turn_id']) || ($this->sentTurns[$roomId] ?? null) === $hand['turn_id']) {
                     continue;
                 }
@@ -294,6 +295,7 @@ final class RealtimeLoad
                 $this->rooms[$roomId]['action_version'] = $version;
                 $this->rooms[$roomId]['legal'] = [];
                 $this->rooms[$roomId]['hand'] = $hand;
+                $this->rooms[$roomId]['action_opens'] = self::now() + ($hand['action_available_in_ms'] ?? 0);
                 $this->rooms[$roomId]['state'] = $payload;
             }
             if ($this->rooms[$roomId]['action_version'] === $version && isset($hand['legal_actions'])) {

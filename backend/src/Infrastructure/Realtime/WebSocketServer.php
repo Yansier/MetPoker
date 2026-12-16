@@ -207,7 +207,7 @@ final class WebSocketServer
             default => [],
         };
         $optional = match ($type) {
-            'game.action' => ['target_round_total' => 'target'],
+            'game.action' => ['target_round_total' => 'target', 'timer_generation' => 'generation'],
             'room.pause' => ['reason' => 'reason', 'expected_version' => 'version'],
             default => ['expected_version' => 'version'],
         };

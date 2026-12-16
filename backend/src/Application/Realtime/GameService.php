@@ -40,6 +40,8 @@ final class GameService
     private array $pendingActions = [];
     /** @var array<string, array{plan:PreparedCommand,version:int,attendees:array}> */
     private array $pendingStarts = [];
+    /** @var array<string, list<HandPresentation>> */
+    private array $history = [];
     private readonly BotDecisionContextFactory $botContext;
     private readonly BotDecisionRunner $botRunner;
     private readonly BotStrategy $strategy;
@@ -81,7 +83,7 @@ final class GameService
 
     public function forget(string $roomId): void
     {
-        unset($this->hands[$roomId], $this->pendingActions[$roomId], $this->pendingStarts[$roomId]);
+        unset($this->hands[$roomId], $this->pendingActions[$roomId], $this->pendingStarts[$roomId], $this->history[$roomId]);
     }
 
     public function prepareDrain(string $roomId): ?PreparedCommand
@@ -107,6 +109,9 @@ final class GameService
     public function prepareStart(string $roomId, array $connectedPlayerIds, ?Closure $refreshConnected = null): ?PreparedCommand
     {
         if ($this->hasActiveHand($roomId)) {
+            return null;
+        }
+        if (($this->hands[$roomId] ?? null)?->waitingForNextHand(($this->monotonicMs)())) {
             return null;
         }
         $room = $this->rooms->room($roomId);
@@ -155,7 +160,11 @@ final class GameService
             }
         }
         $candidate = new LiveHand($hand, $profiles, ($config['action_seconds'] ?? 30) * 1_000,
-            ($config['disconnect_seconds'] ?? 120) * 1_000, $blindPlayers);
+            ($config['disconnect_seconds'] ?? 120) * 1_000, $blindPlayers,
+            $config['action_observation_ms'], $config['settlement_display_ms'],
+            new HandPresentation($hand->handId(), array_intersect_key(
+                array_column($this->rooms->seats($roomId), 'display_name', 'player_id'), array_flip($hand->publicSeats()),
+            )));
         $time = $this->clock->now();
         $terminal = $hand->phase() === HandPhase::Settled;
         $persistSettlement = $terminal && $room['type'] === 'normal'
@@ -193,8 +202,7 @@ final class GameService
             },
             function (array $result) use ($roomId, $candidate): void {
                 unset($this->pendingStarts[$roomId]);
-                $this->scheduleTurn($candidate);
-                $this->hands[$roomId] = $candidate;
+                $this->installHand($roomId, $candidate);
             },
             function () use ($roomId, $room, $eligible, &$reference): void {
                 $plan = $reference?->get();
@@ -216,7 +224,7 @@ final class GameService
         Principal $actor, string $type, string $roomId, array $payload, string $requestId, array $connectedPlayerIds,
     ): PreparedCommand {
         $live = $this->hands[$roomId] ?? null;
-        if ($live === null || !$this->hasActiveHand($roomId) || isset($this->pendingActions[$roomId])) {
+        if ($live === null || isset($this->pendingActions[$roomId])) {
             throw new ApplicationError('ROOM_STATE_CONFLICT', 409);
         }
         if ($actor->playerId === null || !in_array($actor->kind, ['authenticated', 'guest'], true)) {
@@ -239,8 +247,8 @@ final class GameService
             }
             return $this->preparePause($roomId, $live, $seat, self::humanSeats($seats), $type === 'room.pause');
         }
-        if ($type !== 'game.action') {
-            throw new ApplicationError('RESOURCE_NOT_FOUND', 404);
+        if ($type !== 'game.action' || !$this->hasActiveHand($roomId)) {
+            throw new ApplicationError('ROOM_STATE_CONFLICT', 409);
         }
         if ($live->paused()) {
             throw new ApplicationError('ROOM_PAUSED', 409);
@@ -249,13 +257,17 @@ final class GameService
         if (($payload['hand_id'] ?? null) !== $hand->handId()) {
             throw new ApplicationError('HAND_MISMATCH', 409);
         }
+        $now = ($this->monotonicMs)();
         if (($payload['turn_id'] ?? null) !== $hand->turnId()
             || (array_key_exists('timer_generation', $payload) && $payload['timer_generation'] !== $live->generation)
-            || $live->deadlineMs === null || ($this->monotonicMs)() >= $live->deadlineMs) {
+            || $live->deadlineMs === null || $now >= $live->deadlineMs) {
             throw new ApplicationError('STALE_STATE', 409);
         }
         if ($hand->currentPlayerId() !== $actor->playerId) {
             throw new ApplicationError('NOT_YOUR_TURN', 409);
+        }
+        if ($live->observationRemaining($now) > 0) {
+            throw new ApplicationError('TURN_NOT_OPEN', 409);
         }
         $action = is_string($payload['action'] ?? null) ? ActionType::tryFrom($payload['action']) : null;
         $target = $payload['target_round_total'] ?? null;
@@ -272,10 +284,14 @@ final class GameService
     public function connectionChanged(string $roomId, array $connectedPlayerIds, ?array $disconnectDeadlines = null): ?PreparedCommand
     {
         $live = $this->hands[$roomId] ?? null;
-        if ($live === null || !$this->hasActiveHand($roomId) || $live->finishing || isset($this->pendingActions[$roomId])) {
+        if ($live === null || $live->finishing || isset($this->pendingActions[$roomId])) {
             return null;
         }
         $now = ($this->monotonicMs)();
+        $settled = !$this->hasActiveHand($roomId);
+        if ($settled && !$live->waitingForNextHand($now)) {
+            return null;
+        }
         $human = self::humanSeats($this->rooms->seats($roomId));
         $sole = count($human) === 1 ? $human[0] : null;
         $disconnected = null;
@@ -293,8 +309,9 @@ final class GameService
                 $deadline = null;
             }
         }
-        $finish = $sole !== null && $sole['status'] === 'pending_leave';
-        $releaseManual = $live->manuallyPaused && ($this->rooms->room($roomId)['closing_requested'] ?? false);
+        $closing = (bool) $this->rooms->room($roomId)['closing_requested'];
+        $finish = ($sole !== null && $sole['status'] === 'pending_leave') || ($settled && ($human === [] || $closing));
+        $releaseManual = $live->manuallyPaused && ($closing || $sole === null);
         if ($disconnected === $live->disconnectedPlayer && $deadline === $live->disconnectExpiresMs && !$finish && !$releaseManual) {
             return null;
         }
@@ -303,6 +320,8 @@ final class GameService
         $candidate->disconnectExpiresMs = $deadline;
         if ($finish) {
             $candidate->finishing = true;
+            $candidate->disconnectedPlayer = null;
+            $candidate->disconnectExpiresMs = null;
         }
         if ($finish || $releaseManual) {
             $candidate->manuallyPaused = false;
@@ -318,7 +337,7 @@ final class GameService
             return $this->pendingActions[$roomId]['plan'];
         }
         $live = $this->hands[$roomId] ?? null;
-        if ($live === null || !$this->hasActiveHand($roomId)) {
+        if ($live === null) {
             return null;
         }
         $now = ($this->monotonicMs)();
@@ -354,17 +373,32 @@ final class GameService
         $live = $this->hands[$roomId];
         $hand = $live->hand;
         $player = $task['acting_player_id'];
+        $source = 'timeout';
         if (!$live->finishing && isset($live->botProfiles[$player])) {
             $context = $this->botContext->create($hand, $player, $live->botProfiles[$player], $this->decisionRandom, $this->samplingRandom);
             $decision = $this->botRunner->decide($this->strategy, $context);
             $action = $this->botRunner->toPlayerAction($hand, $decision->decision);
+            $source = 'bot';
         } else {
             $action = new PlayerAction(
                 $hand->handId(), $task['turn_id'], $player,
                 $hand->legalActions()->allows(ActionType::Check) ? ActionType::Check : ActionType::Fold,
             );
+            if ($live->finishing) {
+                $source = 'safety';
+            }
         }
-        return $this->prepareAction($roomId, $live, $action, autonomous: true);
+        return $this->prepareAction($roomId, $live, $action, $source);
+    }
+
+    public function records(string $roomId, ?string $viewer): array
+    {
+        $hand = $this->hands[$roomId] ?? null;
+        return [
+            'hand_events' => $hand?->presentation->events() ?? [],
+            'hand_names' => (object) ($hand?->presentation->names ?? []),
+            'recent_hands' => array_map(static fn (HandPresentation $item): array => $item->summary($viewer), $this->history[$roomId] ?? []),
+        ];
     }
 
     /** Caller supplies only the verified, currently seated viewer's player ID. */
@@ -396,13 +430,19 @@ final class GameService
                 'awards' => (object) $award->amountsByPlayer,
             ];
         }
-        $remaining = $live->deadlineMs === null ? $live->remainingMs : max(0, $live->deadlineMs - ($this->monotonicMs)());
+        $now = ($this->monotonicMs)();
+        $observation = $live->observationRemaining($now);
+        $remaining = $live->deadlineMs === null ? $live->remainingMs : max(0, $live->deadlineMs - $now);
+        if ($remaining !== null && $hand->currentPlayerId() !== null && !isset($live->botProfiles[$hand->currentPlayerId()])) {
+            $remaining = max(0, $remaining - $observation);
+        }
         $view = [
             'hand_id' => $hand->handId(), 'phase' => $hand->phase()->value, 'button_seat' => $hand->buttonSeat(),
             ...$live->blindPlayers,
             'board' => $hand->boardCodes(), 'pot' => $pot, 'players' => $players, 'current_bet' => $hand->currentBet(),
             'turn_id' => $hand->turnId(), 'acting_player_id' => $hand->currentPlayerId(), 'timer_generation' => $live->generation,
             'duration_ms' => $live->durationMs, 'remaining_ms' => $remaining,
+            'action_available_in_ms' => $observation, 'settlement_remaining_ms' => $live->displayRemaining($now),
             'deadline' => $live->deadlineUnixMs === null ? null : self::absoluteDeadline($live->deadlineUnixMs),
             'paused' => $live->paused(), 'pause_reasons' => array_values(array_filter([
                 $live->manuallyPaused ? 'manual' : null, $live->disconnectedPlayer !== null ? 'disconnect' : null,
@@ -432,7 +472,7 @@ final class GameService
         return $view;
     }
 
-    private function prepareAction(string $roomId, LiveHand $live, PlayerAction $action, bool $autonomous = false): PreparedCommand
+    private function prepareAction(string $roomId, LiveHand $live, PlayerAction $action, string $source = 'player'): PreparedCommand
     {
         $candidate = clone $live;
         $candidate->hand = clone $live->hand;
@@ -459,12 +499,12 @@ final class GameService
                 }
                 return [...$this->receipt($roomId, $candidate->hand), 'accepted_turn_id' => $action->turnId];
             },
-            function (array $result) use ($roomId, $candidate): void {
+            function (array $result) use ($roomId, $candidate, $source): void {
                 unset($this->pendingActions[$roomId]);
-                $this->scheduleTurn($candidate);
-                $this->hands[$roomId] = $candidate;
+                $candidate->presentation = clone $candidate->presentation;
+                $this->installHand($roomId, $candidate, $source);
             },
-            $terminal || $autonomous ? function () use ($roomId, $terminal, &$reference): void {
+            $terminal || $source !== 'player' ? function () use ($roomId, $terminal, &$reference): void {
                 $plan = $reference?->get();
                 if ($plan !== null) {
                     $this->pendingActions[$roomId] = ['plan' => $plan, 'settled' => $terminal];
@@ -500,7 +540,8 @@ final class GameService
 
     private function preparePause(string $roomId, LiveHand $live, array $seat, array $humanSeats, bool $pause): PreparedCommand
     {
-        if (count($humanSeats) !== 1 || $seat['status'] !== 'occupied' || $live->finishing) {
+        if (count($humanSeats) !== 1 || $seat['status'] !== 'occupied' || $live->finishing
+            || ($live->hand->phase() === HandPhase::Settled && !$live->waitingForNextHand(($this->monotonicMs)()))) {
             throw new ApplicationError('FORBIDDEN', 403);
         }
         if ($pause === $live->manuallyPaused) {
@@ -531,15 +572,34 @@ final class GameService
         );
     }
 
-    private function scheduleTurn(LiveHand $live): void
+    private function installHand(string $roomId, LiveHand $live, ?string $source = null): void
+    {
+        $live->presentation->capture($live->hand, $source ?? 'player');
+        if ($live->hand->phase() === HandPhase::Settled) {
+            $this->history[$roomId][] = $live->presentation;
+            $this->history[$roomId] = array_slice($this->history[$roomId], -20);
+        }
+        $this->scheduleTurn($live, afterAction: $source !== null);
+        $this->hands[$roomId] = $live;
+    }
+
+    private function scheduleTurn(LiveHand $live, bool $afterAction): void
     {
         ++$live->generation;
         $live->remainingMs = null;
+        $live->observationUntilMs = $live->displayUntilMs = null;
+        $live->observationRemainingMs = $live->displayRemainingMs = 0;
+        $now = ($this->monotonicMs)();
+        $observation = $afterAction && !$live->finishing ? $live->observationMs : 0;
+        $live->observationUntilMs = $now + $observation;
         $player = $live->hand->currentPlayerId();
         if ($player === null) {
             $live->deadlineMs = null;
             $live->deadlineUnixMs = null;
             $live->durationMs = 0;
+            if (!$live->finishing) {
+                $live->displayUntilMs = $now + $live->settlementMs;
+            }
             return;
         }
         $live->durationMs = match (true) {
@@ -547,24 +607,39 @@ final class GameService
             isset($live->botProfiles[$player]) => $this->timerRandom->nextInt(1_000, 3_000),
             default => $live->humanActionMs,
         };
-        $live->deadlineMs = ($this->monotonicMs)() + $live->durationMs;
-        $live->deadlineUnixMs = $this->clock->now() * 1_000 + $live->durationMs;
+        $delay = $observation + $live->durationMs;
+        if (isset($live->botProfiles[$player])) {
+            $live->durationMs = max($observation, $live->durationMs);
+            $delay = $live->durationMs;
+        }
+        $live->deadlineMs = $now + $delay;
+        $live->deadlineUnixMs = $this->clock->now() * 1_000 + $delay;
     }
 
     private function reclock(LiveHand $previous, LiveHand $candidate, int $now): void
     {
         if ($candidate->finishing) {
             $candidate->remainingMs = null;
-            $candidate->deadlineMs = $now;
-            $candidate->deadlineUnixMs = $this->clock->now() * 1_000;
+            $candidate->deadlineMs = $candidate->hand->currentPlayerId() === null ? null : $now;
+            $candidate->deadlineUnixMs = $candidate->deadlineMs === null ? null : $this->clock->now() * 1_000;
+            $candidate->observationUntilMs = $candidate->displayUntilMs = null;
+            $candidate->observationRemainingMs = $candidate->displayRemainingMs = 0;
         } elseif (!$previous->paused() && $candidate->paused()) {
-            $candidate->remainingMs = max(0, ($previous->deadlineMs ?? $now) - $now);
+            $candidate->remainingMs = $previous->deadlineMs === null ? null : max(0, $previous->deadlineMs - $now);
             $candidate->deadlineMs = null;
             $candidate->deadlineUnixMs = null;
+            $candidate->observationRemainingMs = $previous->observationRemaining($now);
+            $candidate->displayRemainingMs = $previous->displayRemaining($now);
+            $candidate->observationUntilMs = $candidate->displayUntilMs = null;
         } elseif ($previous->paused() && !$candidate->paused()) {
-            $candidate->deadlineMs = $now + ($previous->remainingMs ?? 0);
-            $candidate->deadlineUnixMs = $this->clock->now() * 1_000 + ($previous->remainingMs ?? 0);
+            if ($previous->remainingMs !== null) {
+                $candidate->deadlineMs = $now + $previous->remainingMs;
+                $candidate->deadlineUnixMs = $this->clock->now() * 1_000 + $previous->remainingMs;
+            }
             $candidate->remainingMs = null;
+            $candidate->observationUntilMs = $now + $previous->observationRemainingMs;
+            $candidate->displayUntilMs = $now + $previous->displayRemainingMs;
+            $candidate->observationRemainingMs = $candidate->displayRemainingMs = 0;
         }
         ++$candidate->generation;
     }

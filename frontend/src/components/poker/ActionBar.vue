@@ -19,7 +19,7 @@ function suggested(multiplier: number) {
   if (bounds) amount.value = String(Math.min(bounds.max, Math.max(bounds.min, committed.value + Math.floor(props.hand.pot * multiplier))))
 }
 function submitTarget() {
-  if (valid.value && range.value && parsed.value !== null) emit('action', range.value.action, parsed.value)
+  if (!props.waiting && valid.value && range.value && parsed.value !== null) emit('action', range.value.action, parsed.value)
 }
 </script>
 

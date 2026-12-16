@@ -125,6 +125,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; }
 .table-rail::after { content: ''; position: absolute; inset: 13px; border: 1px solid #bdca8e4f; border-radius: inherit; }
 .felt-center { position: absolute; inset: 50% auto auto 50%; transform: translate(-50%,-50%); display: grid; justify-items: center; gap: 7px; }
 .table-round, .table-blinds { font-size: .86rem; color: #d8e5da; white-space: nowrap; }
+.table-last-action { max-width: min(50vw,245px); overflow: hidden; text-overflow: ellipsis; }
 .table-blinds span { color: #a9c3b1; }
 .table-pot { display: flex; align-items: center; justify-content: center; gap: 7px; color: var(--gold); font-size: .88rem; background: #082e22; padding: 4px 13px; border-radius: 20px; white-space: nowrap; }
 .table-pot strong { font-size: 1.07rem; font-variant-numeric: tabular-nums; }
@@ -171,6 +172,21 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; }
 .inline-form label { width: min(152px,100%); }
 .award-row { display: flex; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .final-stacks { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.showdown-cards { display: inline-flex; align-items: center; gap: 3px; margin-inline: 4px; }
+.showdown-cards .poker-card { width: 21px; border-radius: 4px; }
+.showdown-cards .card-suit { font-size: 12px; }
+.showdown-cards .card-corner { font-size: 9px; }
+.seat-action { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.table-result { justify-self: end; display: flex; flex-wrap: wrap; gap: 5px 12px; align-items: baseline; border: 1px solid #8b7b50; border-radius: 9px; padding: 6px 11px; background: #233629; }
+.table-result strong { color: var(--gold); }
+.hand-records, .game-audio { border-top: 1px solid var(--line); padding-top: 10px; }
+.hand-records summary { cursor: pointer; font-weight: 720; }
+.hand-records h3 { margin: 9px 0 3px; font-size: .86rem; }
+.record-list { margin: 0; padding: 0; list-style: none; max-height: 238px; overflow: auto; }
+.record-list li { font-size: .78rem; border-bottom: 1px solid var(--line); padding: 5px 0; overflow-wrap: anywhere; }
+.record-result { display: block; color: var(--muted); }
+.game-audio { display: grid; gap: 6px; }
+.game-audio input[type=range] { width: 100%; }
 .room-side, .room-entry { display: grid; gap: 14px; }
 .room-entry { max-width: 600px; margin-inline: auto; }
 .room-details { display: grid; gap: 9px; }

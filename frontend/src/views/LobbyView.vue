@@ -6,6 +6,7 @@ import type { Json, RequestSpec } from '../api/client'
 import RoomForm from '../components/room/RoomForm.vue'
 import { allowedMode, useIdentity } from '../stores/identity'
 import type { Mode, Receipt } from '../types'
+import { autoFillKey, type BotStrategy } from '../utils/botFill'
 
 const identity = useIdentity()
 const router = useRouter()
@@ -17,6 +18,7 @@ const lastRoom = ref(localStorage.getItem('metpoker.recent-room'))
 const busy = ref(false)
 const message = ref('')
 const uncertain = ref<RequestSpec | null>(null)
+const createFill = ref<BotStrategy>()
 
 async function enter(spec: RequestSpec) {
   if (busy.value) return
@@ -26,6 +28,10 @@ async function enter(spec: RequestSpec) {
   try {
     const joined = await api<Receipt>(spec)
     localStorage.setItem('metpoker.recent-room', joined.room_id)
+    if (spec.path === '/rooms' && createFill.value && 'id' in identity.current) {
+      localStorage.setItem('metpoker.bot-strategy', createFill.value)
+      sessionStorage.setItem(autoFillKey(identity.current.id, joined.room_id), createFill.value)
+    }
     await router.push({
       path: roomPath(joined.room_id),
       query: spec.path.endsWith('/join') && spec.body?.spectator === false ? { admission: 'seat' } : undefined,
@@ -41,7 +47,10 @@ function join() {
   if (code) void enter(write('POST', roomPath(code) + '/join', { spectator: spectator.value, ...(password.value ? { password: password.value } : {}) }))
   password.value = ''
 }
-function create(body: Json) { void enter(write('POST', '/rooms', body)) }
+function create(body: Json, fill?: BotStrategy) {
+  createFill.value = fill
+  void enter(write('POST', '/rooms', body))
+}
 </script>
 
 <template>

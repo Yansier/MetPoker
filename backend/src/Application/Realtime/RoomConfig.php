@@ -11,7 +11,7 @@ use MetPoker\Domain\Poker\Chip\ChipAmount;
 final class RoomConfig
 {
     public const IMMEDIATE = ['allow_spectators'];
-    public const BOUNDARY = ['auto_next_hand', 'pause_next_hand'];
+    public const BOUNDARY = ['auto_next_hand', 'pause_next_hand', 'action_observation_ms', 'settlement_display_ms'];
 
     private const DEFAULTS = [
         'max_seats' => 6,
@@ -21,6 +21,8 @@ final class RoomConfig
         'default_buy_in' => 10_000,
         'max_buy_in' => 10_000,
         'action_seconds' => 30,
+        'action_observation_ms' => 1_000,
+        'settlement_display_ms' => 4_000,
         'allow_spectators' => true,
         'auto_next_hand' => true,
         'pause_next_hand' => false,
@@ -57,10 +59,12 @@ final class RoomConfig
         self::integer($options['small_blind'], 1, $big - 1);
         self::integer($options['max_seats'], 2, 9);
         self::integer($options['action_seconds'], 1, 300);
+        self::integer($options['action_observation_ms'], 0, 2_000);
+        self::integer($options['settlement_display_ms'], 0, 8_000);
         self::integer($options['disconnect_seconds'], 1, 3_600);
         self::integer($options['empty_seconds'], 1, 86_400);
         self::integer($options['spectator_seconds'], 1, 86_400);
-        foreach ([...self::IMMEDIATE, ...self::BOUNDARY] as $field) {
+        foreach (['allow_spectators', 'auto_next_hand', 'pause_next_hand'] as $field) {
             if (!is_bool($options[$field])) {
                 throw new ApplicationError('VALIDATION_ERROR');
             }

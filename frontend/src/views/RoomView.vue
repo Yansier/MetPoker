@@ -7,10 +7,15 @@ import { RoomChannel } from '../realtime/channel'
 import type { Connection, Update } from '../realtime/channel'
 import { snapshot } from '../realtime/projection'
 import { useIdentity } from '../stores/identity'
-import { chipNumber, chips, countdown, difficultyLabels, queuedLabel } from '../utils/poker'
+import { chipNumber, chips, countdown, difficultyLabels, queuedLabel, windowRemaining } from '../utils/poker'
+import { autoFillKey, botStrategies, isBotStrategy, loadBotPreference, orderedBots } from '../utils/botFill'
+import type { BotStrategy } from '../utils/botFill'
 import type { Action, DirectoryBot, Receipt, Room } from '../types'
+import { AudioService, EventCursor, audioPreference } from '../realtime/audio'
+import { signedChips } from '../utils/handRecords'
 import PokerTable from '../components/poker/PokerTable.vue'
 import ActionBar from '../components/poker/ActionBar.vue'
+import HandRecords from '../components/poker/HandRecords.vue'
 import RoomForm from '../components/room/RoomForm.vue'
 
 const route = useRoute()
@@ -30,7 +35,8 @@ const admissionOnly = computed(() => route.query.admission === 'seat')
 const admissionSeat = ref(1)
 const admissionAmount = ref('')
 const admissionRetry = ref<RequestSpec | null>(null)
-const admissionWaiting = ref(false)
+const admission = ref<{ spec: RequestSpec; queued: boolean } | null>(null)
+const admissionWaiting = computed(() => admission.value?.queued === true)
 const message = ref('')
 const bad = ref(false)
 const uncertain = ref<RequestSpec | null>(null)
@@ -42,10 +48,22 @@ const difficulty = ref('')
 const selectedBot = ref('')
 const botSeat = ref<number | ''>('')
 const fillTotal = ref(1)
+const fillMenu = ref(false)
+const fillStrategy = ref(loadBotPreference())
+const filling = ref(false)
+const autoFill = ref<BotStrategy>()
 const amount = ref('')
-const seatRequest = ref<{ number: number; replace: boolean } | 'topup' | null>(null)
+const seatRequest = ref<{ number: number; replace: boolean } | { generation: number; roomId: string; playerId: string } | null>(null)
+const adding = computed(() => seatRequest.value !== null && 'generation' in seatRequest.value)
 const leaveRequested = ref(false)
 const now = ref(performance.now())
+const sound = ref(audioPreference())
+const audio = new AudioService(sound.value)
+const unlockAudio = () => { void audio.unlock() }
+watch(sound, value => { audio.set(value); unlockAudio() }, { deep: true })
+let audioCursor = new EventCursor()
+let soundedTurn = ''
+const notifyHand = ref('')
 let channel: RoomChannel | null = null
 let epoch = 0
 let lastWalletKey = ''
@@ -53,15 +71,59 @@ const timer = setInterval(() => { now.value = performance.now() }, 100)
 
 const closed = computed(() => room.value?.status === 'closed' || room.value?.status === 'quarantined')
 const live = computed(() => connection.value === 'live' && !closed.value)
-const locked = computed(() => !live.value || busy.value || awaiting.value || !!uncertain.value)
+const gameLocked = computed(() => !live.value || busy.value || awaiting.value
+  || !!(uncertain.value && !uncertain.value.path.endsWith('/bots')))
+const locked = computed(() => gameLocked.value || filling.value || !!uncertain.value)
 const ownSeat = computed(() => room.value?.seats.find(item => item.player_id === player.value))
+function sameSeat(target: { generation: number; roomId: string; playerId: string }) {
+  return room.value?.room_id === target.roomId && player.value === target.playerId
+    && ownSeat.value?.status === 'occupied' && room.value?.seat_generation === target.generation
+}
+watch([() => room.value?.seat_generation, () => ownSeat.value?.status], () => {
+  const target = seatRequest.value
+  if (target && 'generation' in target && !sameSeat(target)) seatRequest.value = null
+})
 const solo = computed(() => ownSeat.value?.status === 'occupied' && room.value?.seats.filter(item => item.kind !== 'bot').length === 1)
 const empty = computed(() => Array.from({ length: room.value?.config.max_seats ?? 0 }, (_, i) => i + 1)
   .filter(index => !room.value?.seats.some(item => item.seat_no === index)))
+const fillCapacity = computed(() => Math.max(0, empty.value.length - (ownSeat.value ? 0 : 1)))
+watch([live, () => ownSeat.value?.status, () => room.value?.viewer_is_owner, () => room.value?.closing, autoFill, locked], () => {
+  if (!room.value?.viewer_is_owner || room.value.closing || ownSeat.value?.status !== 'occupied' || locked.value || !autoFill.value) return
+  const strategy = autoFill.value
+  autoFill.value = undefined
+  sessionStorage.removeItem(autoFillKey(player.value, room.value.room_id))
+  if (fillCapacity.value > 0) void fillBots(fillCapacity.value, strategy, true)
+})
 const availableBots = computed(() => directory.value.filter(bot => !difficulty.value || bot.difficulty === difficulty.value))
 const remaining = computed(() => {
   const hand = room.value?.hand
-  return hand && meta.value ? countdown(hand, meta.value.serverTime, meta.value.receivedAt, now.value) : 0
+  const bot = room.value?.seats.some(seat => seat.player_id === hand?.acting_player_id && seat.kind === 'bot')
+  return hand && meta.value ? countdown(hand, meta.value.serverTime, meta.value.receivedAt, now.value, bot) : 0
+})
+const observationRemaining = computed(() => {
+  const hand = room.value?.hand
+  return hand && meta.value ? windowRemaining(hand.action_available_in_ms, hand.paused, meta.value.receivedAt, now.value) : 0
+})
+const observing = computed(() => observationRemaining.value > 0)
+const displayRemaining = computed(() => {
+  const hand = room.value?.hand
+  return hand && meta.value ? windowRemaining(hand.settlement_remaining_ms, hand.paused, meta.value.receivedAt, now.value) : 0
+})
+const personalResult = computed(() => {
+  const current = room.value
+  if (!live.value || !current?.hand?.end_reason || notifyHand.value !== current.hand.hand_id || displayRemaining.value <= 0) return undefined
+  return current.recent_hands.find(item => item.hand_id === notifyHand.value)?.personal
+})
+const preparingNext = computed(() => room.value?.config.auto_next_hand && !room.value.config.pause_next_hand
+  && !room.value?.closing && room.value.seats.filter(seat => seat.ready && seat.status === 'occupied' && (seat.stack ?? 0) > 0).length >= 2)
+watch([live, observing, () => room.value?.hand?.turn_id, () => room.value?.hand?.paused], () => {
+  const hand = room.value?.hand
+  if (!live.value || observing.value || !hand?.turn_id || hand.paused || hand.acting_player_id !== player.value) return
+  const key = hand.hand_id + ':' + hand.turn_id
+  if (key !== soundedTurn) {
+    soundedTurn = key
+    audio.play('turn')
+  }
 })
 const labels: Record<Connection, string> = {
   idle: '正在读取', ticket: '正在获取票据', opening: '正在连接',
@@ -72,7 +134,7 @@ function tell(text: string, failure = false) { message.value = text; bad.value =
 function discardPrivate() {
   if (!room.value?.hand) return
   const { hole_cards, legal_actions, ...publicHand } = room.value.hand
-  room.value = { ...room.value, hand: publicHand }
+  room.value = { ...room.value, hand: publicHand, recent_hands: room.value.recent_hands.map(({ personal, ...item }) => item) }
   meta.value = null
 }
 function storageKey(id: string) { return 'metpoker.pending:' + player.value + ':' + id }
@@ -88,6 +150,20 @@ function restoreRequests(id: string) {
   } catch { retained.value = {} }
   queued.value = Object.fromEntries(Object.keys(retained.value).map(key => [key, '等待当前手结束']))
 }
+function admissionKey() { return 'metpoker.admission:' + player.value + ':' + lookup.value }
+function saveAdmission(value: typeof admission.value, key = admissionKey()) {
+  admission.value = value
+  if (value) sessionStorage.setItem(key, JSON.stringify(value))
+  else sessionStorage.removeItem(key)
+}
+function restoreAdmission() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(admissionKey()) ?? 'null') as typeof admission.value
+    const path = roomPath(lookup.value) + '/seats/'
+    return saved?.spec?.method === 'POST' && /^[a-f0-9-]{36}$/i.test(saved.spec.id ?? '')
+      && saved.spec.path.startsWith(path) && /^[1-9]\/requests$/.test(saved.spec.path.slice(path.length)) ? saved : null
+  } catch { return null }
+}
 async function wallet() {
   const current = identity.current
   if (current.kind !== 'player') return
@@ -97,6 +173,17 @@ async function wallet() {
   } catch { /* The next authorized update will refresh the wallet. */ }
 }
 function roomUpdate(update: Update) {
+  const hand = update.room.hand
+  const previous = meta.value
+  if (hand) {
+    const fresh = update.animate && previous !== null && update.room.state_version === previous.room.state_version + 1
+    const events = audioCursor.advance(hand.hand_id, update.room.hand_events, fresh)
+    audio.events(events)
+    if (!update.animate) soundedTurn = hand.hand_id + ':' + hand.turn_id
+    if (events.some(event => event.type === 'settled')) notifyHand.value = hand.hand_id
+  }
+  if (!update.animate || !hand?.end_reason) notifyHand.value = ''
+  now.value = update.receivedAt
   meta.value = update
   room.value = update.room
   for (const item of update.room.queued_results) {
@@ -133,19 +220,34 @@ async function open() {
   leaveRequested.value = false
   joinNeeded.value = false
   manage.value = false
+  fillMenu.value = false
+  filling.value = false
+  autoFill.value = undefined
+  seatRequest.value = null
+  admission.value = null
+  admissionRetry.value = null
   directory.value = []
+  audioCursor = new EventCursor()
+  soundedTurn = ''
+  notifyHand.value = ''
   uncertain.value = null
   queued.value = {}
   retained.value = {}
   lastWalletKey = ''
   tell('')
   if (!player.value || !lookup.value) return
+  if (admissionOnly.value && (admission.value = restoreAdmission())) {
+    joinNeeded.value = true
+    if (!await checkAdmission(false) || token !== epoch) return
+  }
   try {
     const reply = await api<Room>(roomPath(lookup.value))
     if (token !== epoch) return
     const initial = snapshot(reply, reply.room_id, player.value)
     if (!initial) throw new ApiError('VALIDATION_ERROR')
     room.value = initial
+    const preference = sessionStorage.getItem(autoFillKey(player.value, initial.room_id))
+    if (isBotStrategy(preference)) autoFill.value = preference
     if (closed.value) { connection.value = 'closed'; return }
     restoreRequests(initial.room_id)
     localStorage.setItem('metpoker.recent-room', initial.room_id)
@@ -175,7 +277,7 @@ async function open() {
   }
 }
 watch([lookup, player], () => { void open() }, { immediate: true })
-onBeforeUnmount(() => { ++epoch; clearInterval(timer); channel?.stop() })
+onBeforeUnmount(() => { ++epoch; clearInterval(timer); channel?.stop(); audio.close() })
 
 async function join() {
   if (busy.value) return
@@ -197,31 +299,59 @@ async function requestAdmission(retry?: RequestSpec) {
   if (amountValue === null || amountValue === 0) { tell('请输入有效的整数筹码。', true); return }
   const spec = retry ?? write('POST', roomPath(lookup.value) + '/seats/' + admissionSeat.value + '/requests',
     amountValue === undefined ? {} : { amount: amountValue })
+  const key = admissionKey()
+  const token = epoch
   busy.value = true
   admissionRetry.value = null
+  saveAdmission({ spec, queued: false }, key)
   try {
     const result = await api<Receipt>(spec)
+    if (token !== epoch) return
     if (result.outcome === 'queued') {
-      admissionWaiting.value = true
+      saveAdmission({ spec, queued: true }, key)
       tell('申请已排队。当前手结束后可检查入座结果。')
-    } else if (result.outcome === 'rejected') {
-      tell(errorLabel(result.code ?? 'VALIDATION_ERROR'), true)
     } else {
-      await open()
+      saveAdmission(null, key)
+      if (result.outcome === 'rejected') tell(queuedLabel('rejected', errorLabel(result.code ?? 'VALIDATION_ERROR')), true)
+      else await open()
     }
   } catch (error) {
+    if (token !== epoch) return
     if (error instanceof ApiError && error.unknownResult) admissionRetry.value = spec
+    else saveAdmission(null, key)
     if (error instanceof ApiError && error.status === 401) identity.expire()
     tell(errorLabel(error), true)
   } finally { busy.value = false }
 }
-async function checkAdmission() {
+async function checkAdmission(reopen = true) {
+  const pending = admission.value
+  if (!pending?.spec.id) return false
+  const token = epoch
+  const key = admissionKey()
   try {
-    await api(roomPath(lookup.value))
-    admissionWaiting.value = false
-    await open()
+    const receipt = await api<Receipt>(roomPath(lookup.value) + '/seat-requests/' + encodeURIComponent(pending.spec.id))
+    if (token !== epoch) return false
+    if (receipt.outcome === 'queued') {
+      saveAdmission({ ...pending, queued: true }, key)
+      tell('申请已排队，等待当前手结束。')
+      return false
+    }
+    saveAdmission(null, key)
+    if (receipt.outcome === 'rejected') {
+      tell(queuedLabel('rejected', errorLabel(receipt.code ?? 'VALIDATION_ERROR')), true)
+      return false
+    }
+    if (reopen) await open()
+    return true
   } catch (error) {
-    tell(error instanceof ApiError && error.status === 403 ? '入座仍待确认。' : errorLabel(error))
+    if (token !== epoch) return false
+    if (error instanceof ApiError && error.status === 401) identity.expire()
+    if (error instanceof ApiError && error.status === 404) {
+      if (pending.queued) saveAdmission(null, key)
+      else admissionRetry.value = pending.spec
+    }
+    tell(errorLabel(error), true)
+    return false
   }
 }
 async function request(spec: RequestSpec, label = '操作已应用') {
@@ -271,25 +401,29 @@ function chooseSeat(number: number, replace: boolean) {
   amount.value = String(room.value?.config.default_buy_in ?? '')
 }
 function topUp() {
-  seatRequest.value = 'topup'
+  const generation = room.value?.seat_generation
+  if (!room.value || !generation || ownSeat.value?.status !== 'occupied') return
+  seatRequest.value = { generation, roomId: room.value.room_id, playerId: player.value }
   amount.value = ''
 }
 async function submitAmount() {
   const value = chipNumber(amount.value)
   const target = seatRequest.value
   if (!value || !target) { tell('请输入有效的整数筹码。', true); return }
-  const result = target === 'topup' ? await mutate('POST', '/buy-ins', { amount: value })
+  if (locked.value) return
+  if ('generation' in target && !sameSeat(target)) { seatRequest.value = null; return }
+  const result = 'generation' in target ? await mutate('POST', '/buy-ins', { amount: value, expected_seat_generation: target.generation })
     : await mutate('POST', '/seats/' + target.number + '/requests', { amount: value, replace_bot: target.replace })
-  if (result) seatRequest.value = null
+  if (result && seatRequest.value === target) seatRequest.value = null
 }
 function socketCommand(type: string, payload: Json = {}, extra: Json = {}) {
-  if (locked.value || !room.value) return
+  if ((type === 'game.action' ? gameLocked.value : locked.value) || !room.value) return
   if (channel?.submit(type, payload, { expected_version: room.value.state_version, ...extra })) awaiting.value = true
 }
 function action(type: Action, target?: number) {
   const hand = room.value?.hand
-  if (!hand || hand.acting_player_id !== player.value || !hand.legal_actions?.types.includes(type) || !hand.turn_id) return
-  socketCommand('game.action', target === undefined ? { action: type } : { action: type, target_round_total: target },
+  if (!hand || observing.value || hand.paused || hand.acting_player_id !== player.value || !hand.legal_actions?.types.includes(type) || !hand.turn_id) return
+  socketCommand('game.action', { action: type, timer_generation: hand.timer_generation, ...(target === undefined ? {} : { target_round_total: target }) },
     { hand_id: hand.hand_id, turn_id: hand.turn_id })
 }
 function leaveRoom() {
@@ -316,19 +450,70 @@ async function addBot() {
   botSeat.value = ''
   await loadBots()
 }
-async function fillBots() {
-  const available = availableBots.value.filter(bot => bot.available)
-  const seats = empty.value.slice(0, fillTotal.value)
-  const done: string[] = []
-  for (const [index, seat] of seats.entries()) {
-    const bot = available[index]
-    if (!bot) { done.push(seat + ' 号位：无可用机器人'); continue }
-    const result = await mutate('POST', '/bots', { player_id: bot.player_id, seat_no: seat }, undefined, false)
-    done.push(seat + ' 号位：' + (result?.outcome === 'queued' ? '已排队' : result ? '已添加' : message.value))
-    if (uncertain.value) break
+async function fillBots(count: number, strategy = fillStrategy.value, automatic = false) {
+  const current = room.value
+  if (!current?.viewer_is_owner || current.closing || locked.value) return
+  const token = epoch
+  const seats = empty.value.slice(0, Math.min(count, fillCapacity.value))
+  if (!seats.length) return
+  filling.value = true
+  fillMenu.value = false
+  localStorage.setItem('metpoker.bot-strategy', strategy)
+  let applied = 0
+  let queuedCount = 0
+  let unknown = 0
+  let failure = ''
+  try {
+    const url = roomPath(current.room_id) + '/bots'
+    const list = await api<{ items: DirectoryBot[] }>(url)
+    const candidates = orderedBots(list.items, strategy)
+    for (const seat of seats) {
+      if (token !== epoch) return
+      if (!room.value?.viewer_is_owner || room.value.closing || connection.value !== 'live') {
+        failure = '房间状态已变化，填充提前结束。'
+        break
+      }
+      if (room.value.seats.some(item => item.seat_no === seat)) continue
+      for (let bot = candidates.shift(); bot; bot = candidates.shift()) {
+        const spec = write('POST', url, { player_id: bot.player_id, seat_no: seat })
+        try {
+          const result = await api<Receipt>(spec)
+          if (result.outcome === 'queued') ++queuedCount
+          else if (result.outcome === 'applied') ++applied
+          break
+        } catch (error) {
+          if (token !== epoch) return
+          if (error instanceof ApiError && error.unknownResult) {
+            uncertain.value = spec
+            ++unknown
+            break
+          }
+          if (error instanceof ApiError && error.code === 'INSUFFICIENT_WALLET_BALANCE') continue
+          if (error instanceof ApiError && ['FORBIDDEN', 'ROOM_STATE_CONFLICT'].includes(error.code)) {
+            const refreshed = await api<Room>(roomPath(current.room_id))
+            if (!refreshed.viewer_is_owner || refreshed.closing || refreshed.seats.some(item => item.seat_no === seat)) break
+            continue
+          }
+          throw error
+        }
+      }
+      if (unknown) break
+    }
+    if (token !== epoch) return
+    if (manage.value) await loadBots()
+  } catch (error) {
+    if (token !== epoch) return
+    if (error instanceof ApiError && error.status === 401) identity.expire()
+    failure = errorLabel(error)
+  } finally {
+    if (token === epoch) {
+      filling.value = false
+      const failed = seats.length - applied - queuedCount - unknown
+      tell(`机器人填充：入座 ${applied} · 排队 ${queuedCount} · 未填充 ${failed}`
+        + (unknown ? ` · 待确认 ${unknown}` : '') + '。' + (failure || (automatic ? '请准备开始。' : '')),
+      failed > 0 || unknown > 0 || !!failure)
+    }
   }
-  tell(done.join(' · '))
-  await loadBots()
 }
 async function copy(kind: 'code' | 'link') {
   if (!room.value) return
@@ -339,7 +524,7 @@ async function copy(kind: 'code' | 'link') {
 </script>
 
 <template>
-  <div class="page-width room-page">
+  <div class="page-width room-page" @pointerdown.capture="unlockAudio" @keydown.capture="unlockAudio">
     <template v-if="room">
       <div class="room-heading">
         <div><RouterLink to="/" class="back-link">← 返回大厅</RouterLink>
@@ -354,30 +539,41 @@ async function copy(kind: 'code' | 'link') {
       <p v-if="room.closing && !closed" class="notice" role="status">房间将在当前手安全结束后关闭。</p>
       <div class="room-grid">
         <div class="table-column">
-          <PokerTable :room="room" :player="player" :animate="meta?.animate ?? false" :ready="!locked && !room.closing" @seat="chooseSeat" />
+          <div v-if="personalResult" class="table-result" role="status" aria-label="本手个人结果">
+            <strong>{{ personalResult.net_game_profit > 0 ? '本手净盈利' : personalResult.net_game_profit < 0 ? '本手净亏损' : '本手持平' }} {{ signedChips(personalResult.net_game_profit) }}</strong>
+            <span>底池奖励 {{ chips(personalResult.pot_awarded) }}</span>
+            <span class="fine muted">{{ room.hand?.paused ? '已暂停' : preparingNext ? '下一手最早 ' + Math.ceil(Math.max(displayRemaining, observationRemaining) / 1000) + ' 秒后' : '等待准备' }}</span>
+          </div>
+          <PokerTable :room="room" :player="player" :animate="meta?.animate ?? false" :observing="observing" :ready="!locked && !room.closing" @seat="chooseSeat" />
           <section class="turn-panel panel" aria-label="行动区">
             <div class="section-heading">
               <div>
-                <h2>{{ !live ? '等待连接' : room.hand?.paused ? '当前手牌已暂停' : room.hand?.acting_player_id === player ? '轮到你行动' : room.hand?.acting_player_id ? '等待其他玩家' : '牌桌操作' }}</h2>
+                <h2>{{ !live ? '等待连接' : room.hand?.paused ? '牌桌已暂停' : observing ? '观察上一行动' : room.hand?.acting_player_id === player ? '轮到你行动' : room.hand?.acting_player_id ? '等待其他玩家' : '牌桌操作' }}</h2>
                 <p class="fine muted">{{ room.viewer_role === 'spectator' ? '旁观视角' : ownSeat?.ready ? '你已准备' : '入座后准备即可参与下一手' }}</p>
               </div>
               <span v-if="live && room.hand?.acting_player_id" class="turn-clock" aria-label="剩余行动时间">{{ Math.ceil(remaining / 1000) }} s</span>
               <button v-if="!live && !closed" class="btn btn-outline compact" @click="channel?.reconnect()">重新连接</button>
               <button v-else-if="awaiting && message && bad" class="btn btn-outline compact" @click="channel?.reconnect()">重试原行动</button>
             </div>
-            <ActionBar v-if="room.hand && live" :hand="room.hand" :player="player" :waiting="locked" @action="action" />
+            <ActionBar v-if="room.hand && live" :hand="room.hand" :player="player" :waiting="gameLocked || observing" @action="action" />
             <div class="control-row">
               <button v-if="ownSeat?.status === 'occupied' && !room.closing" class="btn btn-outline compact" :disabled="locked" @click="mutate('POST', '/ready', { ready: !ownSeat.ready })">{{ ownSeat.ready ? '取消准备' : '准备' }}</button>
               <button v-if="ownSeat?.status === 'occupied' && !room.closing" class="btn btn-quiet compact" :disabled="locked" @click="topUp">{{ room.type === 'normal' ? '追加筹码' : '补充临时筹码' }}</button>
-              <button v-if="solo && room.hand?.acting_player_id" class="btn btn-quiet compact" :disabled="locked || !!(room.hand.paused && !room.hand.pause_reasons.includes('manual'))"
+              <button v-if="solo && room.hand && (room.hand.acting_player_id || observing || displayRemaining > 0)" class="btn btn-quiet compact" :disabled="locked || room.closing || !!(room.hand.paused && !room.hand.pause_reasons.includes('manual'))"
                 @click="socketCommand(room.hand.pause_reasons.includes('manual') ? 'room.resume.request' : 'room.pause.request')">{{ room.hand.pause_reasons.includes('manual') ? '恢复当前手' : '暂停当前手' }}</button>
               <button v-if="ownSeat?.status === 'occupied'" class="btn btn-quiet compact" :disabled="locked" @click="mutate('DELETE', '/seats/' + ownSeat.seat_no)">离桌</button>
+              <button v-if="room.viewer_is_owner && fillCapacity && !room.closing" class="btn btn-outline compact" :disabled="locked" :aria-expanded="fillMenu" @click="fillMenu = !fillMenu">填满机器人</button>
               <button class="btn btn-quiet compact" :disabled="busy || awaiting" @click="leaveRoom">{{ !live ? '返回大厅' : '离开房间' }}</button>
             </div>
+            <p v-if="autoFill && !ownSeat" class="fine muted">确认入座后，将{{ botStrategies[autoFill] }}其余空座。</p>
+            <form v-if="fillMenu && room.viewer_is_owner && fillCapacity" class="inline-form" @submit.prevent="fillBots(fillCapacity)">
+              <label>难度策略<select v-model="fillStrategy"><option v-for="(label, value) in botStrategies" :key="value" :value="value">{{ label }}</option></select></label>
+              <button class="btn btn-primary compact" :disabled="locked">填充 {{ fillCapacity }} 个空座</button>
+            </form>
             <form v-if="seatRequest" class="inline-form" @submit.prevent="submitAmount">
-              <label>{{ seatRequest === 'topup' ? '追加金额' : '入座 ' + seatRequest.number + ' 号位' }}<input v-model="amount" name="buy-amount" inputmode="numeric" pattern="[0-9]+" required></label>
+              <label>{{ 'number' in seatRequest ? '入座 ' + seatRequest.number + ' 号位' : '追加金额' }}<input v-model="amount" name="buy-amount" inputmode="numeric" pattern="[0-9]+" required></label>
               <span class="fine muted">{{ room.type === 'normal' ? '使用永久钱包' : '使用房间临时筹码' }}</span>
-              <button class="btn btn-primary compact" :disabled="locked">确认{{ seatRequest === 'topup' ? '追加' : '入座' }}</button>
+              <button class="btn btn-primary compact" :disabled="locked">确认{{ adding ? '追加' : '入座' }}</button>
               <button class="btn btn-quiet compact" type="button" @click="seatRequest = null">取消</button>
             </form>
           </section>
@@ -397,6 +593,11 @@ async function copy(kind: 'code' | 'link') {
             <div><dt>行动时间</dt><dd>{{ room.config.action_seconds }} 秒</dd></div>
             <div><dt>旁观</dt><dd>{{ room.config.allow_spectators ? '允许' : '关闭' }}</dd></div>
           </dl>
+          <HandRecords :room="room" />
+          <div class="game-audio">
+            <label class="checkbox"><input v-model="sound.enabled" type="checkbox">游戏音效</label>
+            <label>音量 {{ sound.volume }}% <input v-model.number="sound.volume" type="range" min="0" max="100" aria-label="游戏音量" :disabled="!sound.enabled"></label>
+          </div>
           <div v-if="!ownSeat && !closed" class="form-stack">
             <p v-if="empty.length" class="fine muted">选择牌桌上的空座即可申请入座。</p>
             <button v-for="bot in room.seats.filter(item => item.kind === 'bot')" :key="bot.player_id" class="btn btn-quiet compact" :disabled="locked" @click="chooseSeat(bot.seat_no, true)">申请替换 {{ bot.display_name }}</button>
@@ -413,8 +614,9 @@ async function copy(kind: 'code' | 'link') {
                 <label>目标座位<select v-model.number="botSeat" name="bot-seat" required><option value="" disabled>请选择</option><option v-for="seat in empty" :key="seat" :value="seat">{{ seat }} 号位</option></select></label>
                 <button class="btn btn-outline compact" :disabled="locked || !selectedBot || !botSeat">添加机器人</button>
               </form>
-              <form v-if="empty.length" class="inline-form" @submit.prevent="fillBots">
-                <label>填充空座数<select v-model.number="fillTotal"><option v-for="count in empty.length" :key="count" :value="count">{{ count }}</option></select></label>
+              <form v-if="fillCapacity" class="inline-form" @submit.prevent="fillBots(fillTotal)">
+                <label>填充空座数<select v-model.number="fillTotal"><option v-for="count in fillCapacity" :key="count" :value="count">{{ count }}</option></select></label>
+                <label>填充策略<select v-model="fillStrategy"><option v-for="(label, value) in botStrategies" :key="value" :value="value">{{ label }}</option></select></label>
                 <button class="btn btn-quiet compact" :disabled="locked">填充机器人</button>
               </form>
               <button v-for="bot in room.seats.filter(seat => seat.kind === 'bot')" :key="bot.player_id" class="btn btn-quiet compact"
@@ -437,7 +639,7 @@ async function copy(kind: 'code' | 'link') {
         <label>买入金额（可选）<input v-model="admissionAmount" inputmode="numeric" pattern="[0-9]+" placeholder="使用房间默认买入"></label>
         <button class="btn btn-primary" :disabled="busy || admissionWaiting || !!admissionRetry">申请入座</button>
         <button v-if="admissionRetry" class="btn btn-outline" type="button" :disabled="busy" @click="requestAdmission(admissionRetry)">重试原申请</button>
-        <button v-if="admissionWaiting" class="btn btn-outline" type="button" @click="checkAdmission">检查入座结果</button>
+        <button v-if="admission" class="btn btn-outline" type="button" @click="checkAdmission()">检查入座结果</button>
       </form>
       <form v-else-if="joinNeeded" class="form-stack" @submit.prevent="join">
         <label>房间密码（如有）<input v-model="password" type="password" autocomplete="off"></label>

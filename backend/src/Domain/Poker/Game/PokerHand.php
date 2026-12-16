@@ -294,10 +294,13 @@ final class PokerHand
     }
 
     /** @return list<DomainEvent> */
-    public function publicEvents(): array
+    public function publicEvents(int $offset = 0): array
     {
-        return array_values(array_filter($this->events, static fn (DomainEvent $event): bool => $event->privateForPlayerId === null));
+        return array_values(array_filter(array_slice($this->events, $offset),
+            static fn (DomainEvent $event): bool => $event->privateForPlayerId === null));
     }
+
+    public function eventCount(): int { return count($this->events); }
 
     /** @return list<DomainEvent> */
     public function eventsVisibleTo(string $playerId): array

@@ -31,13 +31,15 @@ Set-Location ..
 | P/U 身份 | `GET /auth/me` 返回 `must_change_password`。P 再从 `GET /players/me` 读取昵称和钱包，U 使用 `POST /auth/change-password`。登录、注册和一次性兑换使用预认证 CSRF Cookie。 |
 | 游客 | `POST /guest-sessions`、`GET /guest-sessions/me`、`DELETE /guest-sessions/me`。游客资料只含临时 Player ID、昵称和有效期。 |
 | 房间 | `POST /rooms` 创建后返回 `room_id`。房间查询和加入接受房间码，页面根据返回的 ID 签发 WS 票据。 |
-| 房主机器人 | `GET /rooms/{id}/bots` 返回公开名录。批量填充逐项调用现有添加命令。 |
-| 牌桌 | 实时栈由 `hand.players` 提供。盲注身份来自 `hand.small_blind_player_id`、`hand.big_blind_player_id`。实际跟注使用 `actual_call_amount`，下注目标使用 `target_round_total`。 |
-| 命令结果 | HTTP 或 WS 按原请求 ID 重试。合法排队操作显示私有 `queued_results`，资金追加可用相同请求回执查询终态。 |
+| 房主机器人 | `GET /rooms/{id}/bots` 返回公开名录。一次性填充逐席调用现有添加命令。可随机或优先单档，短缺时从其他难度补齐。创建时选择的填充计划在创建者确认买入后执行。 |
+| 牌桌 | 进行中实时栈由 `hand.players` 提供。手间按权威 `seats` 显示当前筹码，结算区保留终局筹码。跟注显示 `actual_call_amount`，普通下注/加注目标至多 `maximum_target - 1`。独立全押按钮发送 `all_in`。 |
+| 命令结果 | HTTP 或 WS 按原请求 ID 重试。追加表单绑定房间、身份和 `seat_generation`。牌桌申请可通过私有 `queued_results` 或申请人 GET 回执查询终态。 |
 
 完整快照替换先前视图。仅旁观身份稳定且版本连续时使用 `room.events` 补发。版本不连续时主动请求快照。页面切换及会话失效时关闭旧连接并撤销私有牌面操作权限。新连接使用新票据。会话存储仅保存可安全重放的资金或动作请求数据，分享 URL 仅包含房间码。
 
-关闭旁观的房间允许受邀者先以成员身份加入，再直接提交受控座位申请。只有入座授权生效后才读取牌桌或签发票据。
+关闭旁观的房间允许受邀者先以成员身份加入，再直接提交受控座位申请。前端在当前标签页保存本人请求 ID，刷新后恢复结果查询。只有入座授权生效后才读取牌桌或签发票据。
+
+桌边显示提交后的行动标签，右栏折叠区含本手公开记录和最近 20 手结算，窄屏排列在行动区下方。新结算即时显示本人净额和底池奖励。恢复快照仅更新历史，声音和结果通知从之后的新事件开始。音效可静音并调节音量，默认 35%，在用户交互后解锁，后台标签页静默。[素材来源](ASSET_LICENSES.md)
 
 ## 验证
 

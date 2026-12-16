@@ -41,12 +41,16 @@ final class RealtimeContentionTest extends TestCase
     {
         $this->directory = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'metpoker-contention-' . bin2hex(random_bytes(12));
         self::assertTrue(mkdir($this->directory, 0700));
-        $store = SqliteStore::open($this->directory . '/runtime.sqlite', create: true, realtime: true);
-        $this->services = new Services($store, random_bytes(32));
+        $path = $this->directory . '/runtime.sqlite';
+        $key = random_bytes(32);
+        $this->services = new Services(SqliteStore::open($path, create: true), $key);
         $this->services->migrations->migrate();
         $this->password = bin2hex(random_bytes(16));
         $admin = $this->services->identity->bootstrapAdmin('contention_owner', 'Room Owner', $this->password);
         $this->services->settings->update(['registration_open' => true], $admin['account_id']);
+        $this->services->store->close();
+        $store = SqliteStore::open($path, realtime: true);
+        $this->services = new Services($store, $key);
         $this->owner = $this->login('contention_owner');
 
         $s = $this->services;
@@ -160,7 +164,8 @@ final class RealtimeContentionTest extends TestCase
         $this->authority->tick();
         $task = $this->game->turnTask($room);
         self::assertSame($this->owner->playerId, $task['acting_player_id']);
-        self::assertSame($this->now + 1_000, $task['deadline_ms']);
+        self::assertSame($this->now + 2_000, $task['deadline_ms']);
+        self::assertSame(1_000, $this->state($room)['hand']->action_available_in_ms);
         self::assertSame([], $this->state($room)['hand']->pause_reasons);
         self::assertSame('occupied', $this->ownerSeat($room)['status']);
         self::assertSame(1, $this->strategy->calls);
@@ -237,7 +242,8 @@ final class RealtimeContentionTest extends TestCase
         $this->authority->tick();
         $after = $this->state($room)['hand'];
         self::assertSame('SETTLED', $after->phase);
-        self::assertSame([], $after->pause_reasons);
+        self::assertSame(['disconnect'], $after->pause_reasons);
+        self::assertSame(4_000, $after->settlement_remaining_ms);
         self::assertNull($this->game->turnTask($room));
         $this->authority->tick();
         self::assertSame($after->hand_id, $this->state($room)['hand']->hand_id);

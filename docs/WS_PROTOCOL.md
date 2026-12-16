@@ -47,7 +47,7 @@
 | `session.authenticate` | ticket | 连接首条；成功后总是先发送当前主体裁剪快照 |
 | `room.sync.request` | last_seen_version | 已认证连接请求连续安全批次；不可安全投影则快照 |
 | `room.ready` | ready boolean | 两手之间设置准备状态 |
-| `game.action` | hand_id, turn_id, action, target_round_total? | 仅当前行动者；all_in 目标由服务端计算且不能绕过加注权 |
+| `game.action` | hand_id, turn_id, action, target_round_total?, timer_generation? | 仅当前行动者。新客户端发送当前计时代际。全押目标由服务端计算。 |
 | `room.pause.request` | reason | 仅单真人规则允许 |
 | `room.resume.request` | 无 | 恢复冻结计时 |
 | `room.leave.request` | 无 | 手中则排队到安全边界 |
@@ -83,6 +83,10 @@ Phase 2B 用 `room.events` 返回连续的公开版本批次，单房最多保�
 
 公开批次必须足以重建该版本的公开状态，包括 `config`、`owner_player_id`、`has_password` 和 `closing`。`viewer_is_owner` 等接收者字段在授权后单独投影。主体发生座位转换时，以新的授权快照替换旧视图。
 
+快照和旁观增量信封顶层可携带当前 `hand_events`、`hand_names` 与 `recent_hands`。每手事件按 `hand_id` 和递增 `seq` 去重。记录来自已提交事件白名单，事件类型为 `hand_started`、`blind`、`action`、`board`、`return`、`reveal`、`award`、`settled`。`action` 带 `phase`、`player_id`、`action`、本次 `committed`、本轮 `round_total` 和来源 `player`、`bot`、`timeout` 或 `safety`。`reveal` 只有实际公开的牌。当前手最多保留 96 条，最近结算最多 20 手。增量只携带一份当前记录窗口，出现快照替代时客户端从收到的序号重新同步。
+
+在座 WS 仅在本人确实参与对应手牌时收到该手 `recent_hands[].personal`，其中 `net_game_profit = final_stack - opening_stack`，`pot_awarded` 为底池奖励。旁观和公共批次只携带公开获奖摘要。在座快照可携带接收者自己的 `seat_generation`，公共批次无此字段。
+
 ## 5. 身份投影
 
 同一内部事件按接收者生成不同 payload：
@@ -99,11 +103,13 @@ Phase 2B 用 `room.events` 返回连续的公开版本批次，单房最多保�
 
 `turn.started` 提供 hand_id、turn_id、acting_player_id、timer_generation、deadline 和 duration；行动者额外收到来自同一领域规则源的 legal_actions。旁观者加入不改变这些字段或延长期限。客户端倒计时仅展示；服务端时钟决定超时。
 
+`hand.action_available_in_ms` 是从投影起剩余的观察时间。行动者可以提前读取自身的合法动作，客户端 MUST 等观察结束才发送。真人 `remaining_ms` 不扣观察等待，客户端用它与本地单调时间显示倒数。`deadline` 包含等待及有效行动时间，机器人任务在观察结束和思考时刻二者中的较晚时刻执行。终局 `hand.settlement_remaining_ms` 是结算展示时间。终局行动观察和结算展示同时开始，到较晚的截止时刻才重新检查开手资格。`paused` 为真时两个剩余值都冻结。结算已提交且边界返还、关房与配置照常执行。
+
 暂停事件包含冻结的 remaining_ms 并使旧 timer_generation 失效；恢复创建新 generation/deadline。玩家行动、暂停/恢复、行动者切换和手牌结束均撤销旧任务。机器人延迟及超时提交 turn 身份；无关 state_version 改变不重启思考，旧 turn 任务无害拒绝。
 
 ## 7. 拒绝、重试与关闭码
 
-`command.rejected.payload` 包含 `code`（`NOT_YOUR_TURN`, `ILLEGAL_ACTION`, `STALE_STATE`, `HAND_MISMATCH`, `ROOM_PAUSED`, `RATE_LIMITED`）、安全说明和 current_version。非法动作不推进版本。网络未知结果时客户端用相同 request_id 重试，不能生成新 ID 造成双动作。
+`command.rejected.payload` 包含 `code`（例如 `NOT_YOUR_TURN`、`TURN_NOT_OPEN`、`ILLEGAL_ACTION`、`STALE_STATE`、`HAND_MISMATCH`、`ROOM_PAUSED`、`RATE_LIMITED`）、安全说明和适用的 current_version。非法动作不推进版本。网络未知结果时客户端 MUST 重试相同 request_id。
 
 应用关闭码建议：4001 未认证、4003 无权限/账号禁用、4008 限速、4009 版本需重同步、4010 房间关闭、1011 服务端异常。可恢复断开使用指数退避加抖动；`SERVICE_RECOVERING` 时停止自动高频重连。
 

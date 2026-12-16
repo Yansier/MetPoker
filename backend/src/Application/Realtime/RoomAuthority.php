@@ -73,7 +73,7 @@ final class RoomAuthority
             $this->authorize($actor, $type, $roomId, $payload, $prepared);
             $fingerprint = $this->fingerprint($type, $roomId, $payload);
             if (($receipt = $this->receipt($actor, $requestId, $fingerprint)) !== null) {
-                if ($type !== 'room.close') {
+                if (!in_array($type, ['room.close', 'room.seat'], true)) {
                     $this->rooms->assertAccess($actor, $receipt['room_id']);
                 }
                 $this->identity->recordActivity($actor);
@@ -112,6 +112,9 @@ final class RoomAuthority
                     $target = $roomId ?? $result['room_id'];
                     $closed = $this->store->one('SELECT closed_at FROM rooms WHERE id=?', [$target])['closed_at'];
                     $safe = $type === 'room.ws_ticket' ? ['operation_status' => 'completed'] : $result;
+                    if ($type === 'room.seat') {
+                        $safe['seat_request'] = true;
+                    }
                     $this->store->execute(
                         'INSERT INTO request_dedup(principal_id,request_id,fingerprint,result_code,response_json,expires_at,room_id)
                          VALUES (?,?,?,200,?,?,?) ON CONFLICT(principal_id,request_id) DO UPDATE SET
@@ -180,6 +183,24 @@ final class RoomAuthority
         $items = $this->rooms->botDirectory($this->identity->refresh($actor), $roomId);
         $this->identity->recordActivity($actor);
         return ['items' => $items];
+    }
+
+    public function seatReceipt(Principal $actor, string $roomId, string $requestId): array
+    {
+        $actor = $this->identity->refresh($actor);
+        $room = $this->rooms->room($roomId)['id'];
+        $row = $this->store->one("SELECT response_json FROM request_dedup
+            WHERE room_id=? AND principal_id=? AND request_id=? AND expires_at>?
+            AND (json_extract(response_json,'$.seat_request')=1 OR EXISTS (
+                SELECT 1 FROM room_pending p WHERE p.room_id=request_dedup.room_id
+                AND p.principal_id=request_dedup.principal_id AND p.request_id=request_dedup.request_id AND p.command='room.seat'
+            ))", [$room, $actor->principalId, $requestId, $this->clock->now()]);
+        if ($row === null) {
+            throw new ApplicationError('RESOURCE_NOT_FOUND', 404);
+        }
+        $this->identity->recordActivity($actor);
+        $receipt = json_decode($row['response_json'], true, flags: JSON_THROW_ON_ERROR);
+        return array_intersect_key($receipt, array_flip(['room_id', 'state_version', 'outcome', 'seat_no', 'code']));
     }
 
     public function connect(string $connectionId, Principal $actor, string $roomId): array
@@ -267,7 +288,8 @@ final class RoomAuthority
                 $batches[] = $batch;
             }
             if (count($batches) === $version - $lastVersion) {
-                return ['type' => 'room.events', 'payload' => ['room_id' => $room, 'state_version' => $version, 'batches' => $batches]];
+                return ['type' => 'room.events', 'payload' => ['room_id' => $room, 'state_version' => $version, 'batches' => $batches,
+                    ...array_intersect_key($snapshot, array_flip(['hand_events', 'hand_names', 'recent_hands']))]];
             }
         }
         return ['type' => 'room.snapshot', 'payload' => $snapshot];
@@ -371,6 +393,7 @@ final class RoomAuthority
                 static fn (array $seat): bool => $seat['kind'] !== 'bot')) > 1)) {
                 $this->mutateRoom($room, fn () => $this->rooms->expire($room, (string) $player, $online));
                 unset($this->disconnected[$room][$player]);
+                $this->connectionChanges[$room] = true;
                 return;
             }
         }
@@ -456,7 +479,8 @@ final class RoomAuthority
             $this->queueResults[$room][] = [$principal, $resolution];
             $this->queueResults[$room] = array_slice($this->queueResults[$room], -self::EVENT_LIMIT);
         }
-        if ($this->rooms->room($room)['closing_requested']) {
+        if ($this->rooms->room($room)['closing_requested'] || in_array($result['outcome'] ?? null, ['seat.vacated', 'seat.pending_leave'], true)
+            || ($result['queued_result']['status'] ?? null) === 'applied') {
             $this->connectionChanges[$room] = true;
         }
         $this->publish($room, ($result['queued_result']['status'] ?? null) === 'rejected');
@@ -466,7 +490,10 @@ final class RoomAuthority
     private function installed(string $room, PreparedCommand $plan, array $result): void
     {
         ($plan->install)($result);
-        if (($result['settled'] ?? false) && isset($result['hand_id'])) {
+        if (($result['outcome'] ?? null) === 'applied' && isset($result['seat_no'])) {
+            $this->connectionChanges[$room] = true;
+        }
+        if (in_array($plan->kind, ['hand.start', 'game.action'], true) && ($result['settled'] ?? false) && isset($result['hand_id'])) {
             $this->boundary[$room] = $result['hand_id'];
         }
         $this->publish($room);
@@ -509,7 +536,8 @@ final class RoomAuthority
             }
         }
         return [...$this->rooms->snapshot($actor, $id), 'room_id' => $id, 'state_version' => $room['version'],
-            'hand' => (object) $this->game->projection($id, $viewer), 'queued_results' => $results];
+            'hand' => (object) $this->game->projection($id, $viewer), 'queued_results' => $results,
+            ...$this->game->records($id, $includePrivate ? $viewer : null)];
     }
 
     private function authorize(Principal $actor, string $type, ?string $room, array $payload, ?array $prepared): void
@@ -600,7 +628,9 @@ final class RoomAuthority
         if ($row['room_id'] === null || !hash_equals($row['fingerprint'], $fingerprint)) {
             throw new ApplicationError('IDEMPOTENCY_KEY_REUSED', 409);
         }
-        return ['room_id' => $row['room_id'], 'data' => json_decode($row['response_json'], true, flags: JSON_THROW_ON_ERROR)];
+        $data = json_decode($row['response_json'], true, flags: JSON_THROW_ON_ERROR);
+        unset($data['seat_request']);
+        return ['room_id' => $row['room_id'], 'data' => $data];
     }
 
     private function limitClosedReceipts(string $room, ?int $closed): void

@@ -113,8 +113,9 @@ final class RoomService
     {
         $room = $this->assertAccess($actor, $roomId);
         $public = $this->publicProjection($room);
-        $seated = in_array($actor->playerId, array_column($public['seats'], 'player_id'), true);
-        return [...$public, 'viewer_role' => $seated ? 'seated' : 'spectator', 'viewer_is_owner' => $this->isOwner($actor, $room)];
+        $seat = $this->seatForPlayer($room['id'], $actor->playerId);
+        return [...$public, 'viewer_role' => $seat === null ? 'spectator' : 'seated',
+            'viewer_is_owner' => $this->isOwner($actor, $room), 'seat_generation' => $seat['occupied_order'] ?? null];
     }
 
     /** Public fields shared by authorized snapshots and replay batches. */
@@ -321,7 +322,7 @@ final class RoomService
             $changes += $pending;
             $pending = [];
         }
-        // Validate pending booleans even where the current hand retains its earlier configuration.
+        // Validate pending settings while the current hand retains its earlier configuration.
         RoomConfig::merge($room['config'], $pending);
         $config = RoomConfig::merge($room['config'], $changes);
         if ($this->store->one("SELECT 1 FROM room_seats WHERE room_id=? AND seat_no>? AND status <> 'vacated' LIMIT 1",
@@ -359,6 +360,10 @@ final class RoomService
         $isBot = $type === 'room.bot.add';
         $playerId = $isBot ? $payload['player_id'] : $actor->playerId;
         $own = $this->seatForPlayer($room['id'], $playerId);
+        if (isset($payload['expected_seat_generation']) && ($own === null || $own['status'] !== 'occupied'
+            || $own['occupied_order'] !== $payload['expected_seat_generation'])) {
+            throw new ApplicationError('SEAT_ADMISSION_CHANGED', 409);
+        }
         $isTopup = $queuedOperation === null ? $type === 'room.buy_in' && $own !== null : $queuedOperation === 'top_up';
         $available = $this->seats($room['id']);
         $seatNo = $isTopup ? $own['seat_no'] : ($payload['seat_no'] ?? $this->firstFreeSeat($room, $available));
@@ -728,10 +733,13 @@ final class RoomService
             $this->bump($room['id']);
         }
         $room = $this->room($room['id']);
-        if ($pending['command'] === 'room.buy_in') {
+        if (in_array($pending['command'], ['room.buy_in', 'room.seat'], true)) {
             $this->store->execute("UPDATE request_dedup SET response_json=?
                 WHERE room_id=? AND principal_id=? AND request_id=? AND json_extract(response_json,'$.outcome')='queued'", [
-                RoomConfig::encode($this->receipt($room, $resolution['status'], array_diff_key($resolution, ['status' => true]))),
+                RoomConfig::encode($this->receipt($room, $resolution['status'], [
+                    ...array_diff_key($resolution, ['status' => true]),
+                    ...($pending['command'] === 'room.seat' ? ['seat_request' => true] : []),
+                ])),
                 $room['id'], $pending['principal_id'], $pending['request_id'],
             ]);
         }
@@ -760,10 +768,13 @@ final class RoomService
     /** Called in the room-closing transaction after its final version has been assigned. */
     public static function discardPending(Store $store, string $roomId, int $version): void
     {
-        $store->execute("UPDATE request_dedup SET response_json=? WHERE room_id=?
+        $store->execute("UPDATE request_dedup SET response_json=json_set(?, '$.seat_request',
+            CASE WHEN EXISTS (SELECT 1 FROM room_pending p WHERE p.room_id=request_dedup.room_id
+                AND p.principal_id=request_dedup.principal_id AND p.request_id=request_dedup.request_id AND p.command='room.seat')
+            THEN 1 ELSE 0 END) WHERE room_id=?
             AND json_extract(response_json,'$.outcome')='queued' AND EXISTS (
                 SELECT 1 FROM room_pending p WHERE p.room_id=request_dedup.room_id AND p.principal_id=request_dedup.principal_id
-                AND p.request_id=request_dedup.request_id AND p.command='room.buy_in'
+                AND p.request_id=request_dedup.request_id AND p.command IN ('room.buy_in','room.seat')
             )", [RoomConfig::encode(['room_id' => $roomId, 'state_version' => $version, 'outcome' => 'rejected',
                 'code' => 'ROOM_STATE_CONFLICT']), $roomId]);
         $store->execute('DELETE FROM room_pending WHERE room_id=?', [$roomId]);
@@ -872,7 +883,7 @@ final class RoomService
             'room.config' => ['password', ...RoomConfig::keys(), ...$versions],
             'room.join' => ['password', 'spectator'],
             'room.seat' => ['seat_no', 'amount', 'replace_bot', ...$versions],
-            'room.buy_in' => ['seat_no', 'amount', 'kind', ...$versions],
+            'room.buy_in' => ['seat_no', 'amount', 'kind', 'expected_seat_generation', ...$versions],
             'room.leave' => ['seat_no', 'leave_room', ...$versions],
             'room.bot.add' => ['player_id', 'seat_no', 'amount', ...$versions],
             'room.bot.remove' => ['player_id', ...$versions],
@@ -915,6 +926,9 @@ final class RoomService
         }
         if (array_key_exists('amount', $payload)) {
             RoomConfig::integer($payload['amount'], 1, ChipAmount::MAXIMUM);
+        }
+        if (array_key_exists('expected_seat_generation', $payload)) {
+            RoomConfig::integer($payload['expected_seat_generation'], 1, ChipAmount::MAXIMUM);
         }
         if (array_key_exists('player_id', $payload) && (!is_string($payload['player_id']) || strlen($payload['player_id']) < 1
             || strlen($payload['player_id']) > 128 || preg_match('/[\p{C}]/u', $payload['player_id']) !== 0)) {

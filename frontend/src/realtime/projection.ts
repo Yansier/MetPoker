@@ -5,6 +5,30 @@ export function record(value: unknown): Record<string, unknown> | null {
     ? value as Record<string, unknown> : null
 }
 
+function records(row: Record<string, unknown>, seated: boolean) {
+  const distinct = new Map<number, Room['hand_events'][number]>()
+  if (Array.isArray(row.hand_events)) {
+    for (const event of row.hand_events.slice(-96)) {
+      if (Number.isSafeInteger(event?.seq) && event.seq > 0) distinct.set(event.seq, event)
+    }
+  }
+  const history = new Map<string, Room['recent_hands'][number]>()
+  if (Array.isArray(row.recent_hands)) {
+    for (const item of row.recent_hands.slice(-20) as Room['recent_hands']) {
+      if (typeof item?.hand_id !== 'string' || item.status !== 'settled' || !Array.isArray(item.awards)) continue
+      history.set(item.hand_id, {
+        hand_id: item.hand_id, status: item.status, reason: item.reason, awards: item.awards,
+        ...(seated && item.personal ? { personal: item.personal } : {}),
+      })
+    }
+  }
+  return {
+    hand_events: [...distinct.values()].sort((a, b) => a.seq - b.seq),
+    hand_names: (record(row.hand_names) ?? {}) as Room['hand_names'],
+    recent_hands: [...history.values()],
+  }
+}
+
 export function snapshot(input: unknown, roomId: string, playerId: string): Room | null {
   const row = record(input)
   if (!row || row.room_id !== roomId || typeof row.code !== 'string'
@@ -26,6 +50,7 @@ export function snapshot(input: unknown, roomId: string, playerId: string): Room
       hand_id: source.hand_id, turn_id: source.turn_id, acting_player_id: source.acting_player_id,
       timer_generation: source.timer_generation, duration_ms: source.duration_ms, remaining_ms: source.remaining_ms,
       deadline: source.deadline, paused: source.paused, pause_reasons: source.pause_reasons,
+      action_available_in_ms: source.action_available_in_ms ?? 0, settlement_remaining_ms: source.settlement_remaining_ms ?? 0,
       phase: source.phase, button_seat: source.button_seat, small_blind_player_id: source.small_blind_player_id,
       big_blind_player_id: source.big_blind_player_id, players: source.players.map(player => ({
         seat_no: player.seat_no, player_id: player.player_id, stack: player.stack, round_committed: player.round_committed,
@@ -44,7 +69,9 @@ export function snapshot(input: unknown, roomId: string, playerId: string): Room
     has_password: row.has_password === true, closing: row.closing === true,
     owner_player_id: typeof row.owner_player_id === 'string' ? row.owner_player_id : null,
     viewer_role: isSeated ? 'seated' : 'spectator', viewer_is_owner: row.viewer_is_owner === true,
+    seat_generation: isSeated && Number.isSafeInteger(row.seat_generation) ? Number(row.seat_generation) : undefined,
     hand, queued_results: Array.isArray(row.queued_results) ? row.queued_results : [],
+    ...records(row, isSeated),
   }
 }
 
@@ -65,5 +92,6 @@ export function applyBatches(current: Room, input: unknown, playerId: string): R
       next = { ...projected, queued_results: next.queued_results }
     }
   }
-  return next.state_version === payload.state_version ? next : null
+  return next.state_version === payload.state_version
+    ? { ...next, ...records(payload, false) } : null
 }

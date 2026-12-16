@@ -36,7 +36,7 @@ export function chipNumber(input: string | number): number | null {
 export function targetRange(legal: Legal) {
   const action = legal.types.includes('raise') ? 'raise' : legal.types.includes('bet') ? 'bet' : null
   const min = action === 'raise' ? legal.minimum_raise_target : legal.minimum_bet_target
-  const max = legal.maximum_target
+  const max = legal.maximum_target === null ? null : legal.maximum_target - 1
   return action && min !== null && max !== null && chipNumber(min) !== null && chipNumber(max) !== null && min <= max
     ? { action, min, max } as const : null
 }
@@ -48,10 +48,15 @@ export function queuedLabel(outcome: string, explanation = '') {
   if (outcome === 'rejected') return '申请已拒绝' + (explanation ? ' · ' + explanation : '')
   return outcome === 'applied' ? '申请已生效' : '等待当前手结束'
 }
-export function countdown(hand: Hand, serverTime: string, receivedAt: number, now: number): number {
+export function countdown(hand: Hand, serverTime: string, receivedAt: number, now: number, bot = false): number {
   if (hand.paused) return Math.max(0, hand.remaining_ms ?? 0)
   if (!hand.acting_player_id) return 0
   const deadline = hand.deadline ? Date.parse(hand.deadline) - Date.parse(serverTime) : NaN
-  const baseline = Number.isFinite(deadline) ? Math.min(hand.remaining_ms ?? deadline, deadline) : hand.remaining_ms ?? 0
-  return Math.max(0, Math.min(hand.duration_ms, baseline - Math.max(0, now - receivedAt)))
+  const baseline = hand.remaining_ms ?? (Number.isFinite(deadline) ? deadline : 0)
+  const elapsed = Math.max(0, now - receivedAt - (bot ? 0 : hand.action_available_in_ms ?? 0))
+  return Math.max(0, Math.min(hand.duration_ms, baseline - elapsed))
+}
+
+export function windowRemaining(milliseconds: number, paused: boolean, receivedAt: number, now: number) {
+  return Math.max(0, milliseconds - (paused ? 0 : Math.max(0, now - receivedAt)))
 }
