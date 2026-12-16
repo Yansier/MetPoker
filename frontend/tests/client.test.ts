@@ -46,7 +46,8 @@ describe('HTTP and identity', () => {
     expect(playable({ kind: 'restricted', username: 'a' })).toBe(false)
     expect(allowedMode({ kind: 'guest', id: 'g', name: 'Visitor' }, 'normal')).toBe(false)
     expect(allowedMode({ kind: 'guest', id: 'g', name: 'Visitor' }, 'practice')).toBe(true)
-    expect(allowedMode({ kind: 'player', id: 'p', name: 'Player', wallet: 1 }, 'normal')).toBe(true)
+    expect(allowedMode({ kind: 'player', id: 'p', name: 'Player', wallet: 1,
+      account: 'a', username: 'example', role: 'player', session: 's', recentUntil: 0 }, 'normal')).toBe(true)
   })
 })
 

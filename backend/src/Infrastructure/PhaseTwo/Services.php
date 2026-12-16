@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MetPoker\Infrastructure\PhaseTwo;
 
+use MetPoker\Application\Admin\AdminReadService;
 use MetPoker\Application\Admin\BotAdminService;
 use MetPoker\Application\Admin\SettingsService;
 use MetPoker\Application\Funds\FundsService;
@@ -34,6 +35,7 @@ final class Services
     public readonly HandSettlementService $settlement;
     public readonly SettingsService $settings;
     public readonly BotAdminService $bots;
+    public readonly AdminReadService $adminRead;
     public readonly BackupService $backups;
     public readonly string $requestKey;
     public readonly string $bridgeKey;
@@ -62,6 +64,7 @@ final class Services
         $this->auth = new AuthService($store, $clock, $ids, $this->security, $this->audit);
         $this->settings = new SettingsService($store, $this->audit, $clock);
         $this->bots = new BotAdminService($store, $this->funds, $this->audit, $clock, $ids);
+        $this->adminRead = new AdminReadService($store);
         $this->backups = new BackupService(
             self::migrationDirectory(), $clock, $ids, $keyId, self::derive($masterKey, 'backup'),
         );

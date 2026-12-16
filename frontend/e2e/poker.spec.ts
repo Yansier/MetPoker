@@ -2,10 +2,12 @@ import { expect, test } from '@playwright/test'
 import type { Browser, Page, WebSocketRoute } from '@playwright/test'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { basename, dirname, join as pathJoin } from 'node:path'
 import type { Room, SettlementDetail } from '../src/types'
 import { statePath } from './teardown'
 
-const state = () => JSON.parse(readFileSync(statePath(), 'utf8')) as { origin: string; username: string; password: string }
+const state = () => JSON.parse(readFileSync(statePath(), 'utf8')) as { origin: string; username: string; password: string; stop: string }
 const endpoint = (id: string) => '/rooms/' + id
 type User = { username: string; password: string; name?: string; account?: string; player?: string }
 type Command = Record<string, unknown>
@@ -60,8 +62,8 @@ async function call<T = Record<string, unknown>>(page: Page, path: string, metho
   else expect(response.ok(), method + ' ' + path + ' ' + (result.error?.code ?? '')).toBeTruthy()
   return result.data as T
 }
-async function userFrom(admin: Page) {
-  const { invitation_code } = await call<{ invitation_code: string }>(admin, '/admin/invitations', 'POST')
+async function userFrom(admin: Page, issued?: string) {
+  const invitation_code = issued ?? (await call<{ invitation_code: string }>(admin, '/admin/invitations', 'POST')).invitation_code
   const name = 'Friend ' + randomBytes(2).toString('hex')
   const username = 'player_' + randomBytes(5).toString('hex')
   const password = randomBytes(18).toString('hex')
@@ -371,7 +373,16 @@ test('真实三人全押在浏览器显示主池、边池和最终栈', async ({
 
 test('旁观者同步设置和房主转移，U 完成强制改密后进入大厅', async ({ browser }) => {
   const admin = await pageFor(browser, state())
-  const owner = await pageFor(browser, await userFrom(admin))
+  await admin.goto('/admin/invitations')
+  const signed = admin.waitForResponse(response => response.url().endsWith('/api/v1/admin/invitations') && response.request().method() === 'POST')
+  await admin.getByRole('button', { name: '生成邀请码' }).click()
+  const issuedId = (await (await signed).json()).data.id
+  const issued = await admin.locator('.secret-issue code').innerText()
+  const owner = await pageFor(browser, await userFrom(admin, issued))
+  await admin.getByRole('button', { name: '关闭凭证' }).click()
+  const invites = await call<{ items: { id: string; used_at: string | null; invitation_code?: string }[] }>(admin, '/admin/invitations?limit=100')
+  expect(invites.items.find(item => item.id === issuedId)?.used_at).toEqual(expect.any(String))
+  expect(invites.items.every(item => !item.invitation_code)).toBe(true)
   const user = await userFrom(admin)
   const next = await pageFor(browser, user)
   const view = await pageFor(browser, await userFrom(admin))
@@ -1015,4 +1026,368 @@ test('3A.2.1 断线跨手恢复后按近期记录切换结算并处理到期', a
   await expect(dialog).toHaveCount(0)
   await cleanup(owner, id)
   await Promise.all([owner, peer].map(page => page.context().close()))
+})
+
+type CreatedAccount = { account: { account_id: string; player_id: string; username: string }; reset_credential: string }
+async function provision(admin: Page, name: string) {
+  return call<CreatedAccount>(admin, '/admin/accounts', 'POST', {
+    username: 'test_' + randomBytes(5).toString('hex'), display_name: name, role: 'player',
+  })
+}
+async function activate(browser: Browser, created: CreatedAccount) {
+  const page = await pageFor(browser)
+  const password = randomBytes(18).toString('hex')
+  await call(page, '/auth/reset-session', 'POST', { reset_credential: created.reset_credential }, { preauth: true })
+  await call(page, '/auth/change-password', 'POST', { new_password: password })
+  await page.goto('/')
+  await expect(page.getByRole('heading', { name: '游戏大厅' })).toBeVisible()
+  return { page, user: { username: created.account.username, password, player: created.account.player_id, account: created.account.account_id } }
+}
+async function adminPage(browser: Browser) {
+  const admin = await pageFor(browser, state())
+  await admin.getByRole('link', { name: '管理后台', exact: true }).click()
+  await expect(admin.getByRole('heading', { name: '管理后台', exact: true })).toBeVisible()
+  await expect(admin.getByText('正式虚拟筹码资产', { exact: true })).toBeVisible()
+  return admin
+}
+async function applyConfirmation(page: Page, reason?: string) {
+  const dialog = page.getByRole('dialog')
+  if (reason) await dialog.getByLabel('操作原因').fill(reason)
+  await dialog.getByRole('button', { name: '确认执行' }).click({ timeout: 6000 })
+}
+
+test('3B 后台按真实角色和近期认证授权，丢弃登出后迟到的读取', async ({ browser }) => {
+  const admin = await adminPage(browser)
+  const created = await provision(admin, 'Scope Player')
+  const regular = await activate(browser, created)
+  const visitor = await guest(browser, 'Scope Guest')
+  const anonymous = await pageFor(browser)
+  const restricted = await pageFor(browser)
+  const separate = await provision(admin, 'Restricted Scope')
+  await call(restricted, '/auth/reset-session', 'POST', { reset_credential: separate.reset_credential }, { preauth: true })
+  for (const page of [regular.page, visitor]) {
+    await expect(page.getByRole('link', { name: '管理后台', exact: true })).toHaveCount(0)
+    await page.goto('/admin/accounts')
+    await expect(page.getByRole('alert')).toHaveText('此页面需要管理员权限。')
+    await call(page, '/admin/overview', 'GET', undefined, { status: 403 })
+  }
+  await anonymous.goto('/admin')
+  await expect(anonymous).toHaveURL(/\/login\?next=/)
+  await call(anonymous, '/admin/overview', 'GET', undefined, { status: 401 })
+  await restricted.goto('/admin')
+  await expect(restricted.getByRole('heading', { name: '设置新密码' })).toBeVisible()
+  await call(restricted, '/admin/overview', 'GET', undefined, { status: 403 })
+
+  const table = await admin.context().newPage()
+  let sockets = 0
+  table.on('websocket', socket => { if (new URL(socket.url()).pathname === '/ws') sockets++ })
+  const playingRoom = await create(table, 'practice')
+  const connections = sockets
+  const me = await call<{ session_id: string; recent_auth_seconds: number }>(admin, '/auth/me')
+  const directory = dirname(state().stop)
+  expect(basename(directory)).toMatch(/^metpoker-e2e-/)
+  execFileSync(process.env.METPOKER_PHP ?? 'php', ['-r',
+    '$db = new PDO("sqlite:" . $argv[1]); $db->prepare("UPDATE sessions SET reauthenticated_at=1 WHERE id=?")->execute([$argv[2]]);',
+    pathJoin(directory, 'metpoker.sqlite'), me.session_id])
+  await admin.reload()
+  await expect(admin.getByRole('heading', { name: '验证管理员密码' })).toBeVisible()
+  await expect(admin.getByText('正式虚拟筹码资产')).toHaveCount(0)
+  await call(admin, '/admin/accounts', 'GET', undefined, { status: 403 })
+  await admin.getByLabel('管理员密码').fill(randomBytes(16).toString('hex'))
+  await admin.getByRole('button', { name: '验证密码' }).click()
+  await expect(admin.getByRole('alert')).toContainText('用户名或密码有误')
+  await expect(admin.getByRole('heading', { name: '验证管理员密码' })).toBeVisible()
+  await admin.getByLabel('管理员密码').fill(state().password)
+  await admin.getByRole('button', { name: '验证密码' }).click()
+  await expect(admin.getByText('正式虚拟筹码资产')).toBeVisible()
+  const renewed = await call<{ session_id: string }>(admin, '/auth/me')
+  expect(renewed.session_id).not.toBe(me.session_id)
+  await expect.poll(() => sockets, { timeout: 12_000 }).toBeGreaterThan(connections)
+  await expect(table.getByText('实时已连接')).toBeVisible()
+  await cleanup(table, playingRoom)
+  await table.close()
+
+  let release!: () => void
+  const delayed = new Promise<void>(resolve => { release = resolve })
+  let ready!: () => void
+  const intercepted = new Promise<void>(resolve => { ready = resolve })
+  await admin.route('**/api/v1/admin/accounts?*', async route => {
+    const response = await route.fetch()
+    expect(response.ok()).toBeTruthy()
+    ready()
+    await delayed
+    await route.fulfill({ response }).catch(() => {})
+  }, { times: 1 })
+  await admin.getByRole('link', { name: '玩家管理' }).click()
+  await intercepted
+  await admin.getByRole('button', { name: '退出', exact: true }).click()
+  await expect(admin.getByRole('heading', { name: '登录', exact: true })).toBeVisible()
+  release()
+  await expect(admin.getByText('Scope Player')).toHaveCount(0)
+  await call(admin, '/admin/accounts', 'GET', undefined, { status: 401 })
+  await Promise.all([admin, regular.page, visitor, anonymous, restricted].map(page => page.context().close()))
+})
+
+test('3B 创建及管理账号，单次复制和按原请求核对邀请码', async ({ browser }) => {
+  const admin = await adminPage(browser)
+  await admin.getByRole('link', { name: '玩家管理' }).click()
+  await admin.getByRole('button', { name: '创建账号' }).click()
+  const username = 'managed_' + randomBytes(4).toString('hex')
+  await admin.getByLabel('新账号用户名').fill(username)
+  await admin.getByLabel('新账号昵称').fill('Managed Player')
+  await admin.getByRole('button', { name: '创建并签发重置凭证' }).click()
+  await applyConfirmation(admin)
+  const first = await admin.locator('.secret-issue code').innerText()
+  await admin.getByRole('button', { name: '关闭凭证' }).click()
+  const listing = await call<{ items: Array<CreatedAccount['account'] & { reset_credential?: string }> }>(admin, '/admin/accounts?limit=100')
+  const account = listing.items.find(item => item.username === username)!
+  expect(account.reset_credential).toBeUndefined()
+  const { page: player, user } = await activate(browser, { account, reset_credential: first })
+  const row = admin.getByRole('row').filter({ hasText: username })
+  await row.getByRole('button', { name: '禁用账号' }).click()
+  await applyConfirmation(admin, '禁用回归验证')
+  await expect(row.getByText('禁用', { exact: true })).toBeVisible()
+  await call(player, '/auth/me', 'GET', undefined, { status: 401 })
+  await row.getByRole('button', { name: '启用账号' }).click()
+  await applyConfirmation(admin, '解禁回归验证')
+  const older = await pageFor(browser, user)
+  await row.getByRole('button', { name: '重置密码' }).click()
+  await applyConfirmation(admin, '重置回归验证')
+  await expect(admin.locator('.secret-issue code')).not.toHaveText(first)
+  await expect(admin.locator('.secret-issue code')).toBeVisible()
+  await call(older, '/auth/me', 'GET', undefined, { status: 401 })
+  await admin.getByRole('button', { name: '关闭凭证' }).click()
+  const owner = admin.getByRole('row').filter({ hasText: state().username })
+  await owner.getByRole('button', { name: '禁用账号' }).click()
+  await applyConfirmation(admin, '最后管理员保护')
+  await expect(admin.getByRole('alert')).toContainText('必须保留至少一个启用的管理员')
+
+  await admin.getByRole('link', { name: '邀请码管理' }).click()
+  await admin.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+  await admin.getByRole('button', { name: '生成邀请码' }).click()
+  const secret = await admin.locator('.secret-issue code').innerText()
+  await admin.getByRole('button', { name: '复制并关闭' }).click()
+  await expect(admin.locator('.secret-issue')).toHaveCount(0)
+  expect(await admin.evaluate(() => navigator.clipboard.readText())).toBe(secret)
+  await admin.getByRole('button', { name: '撤销邀请' }).first().click()
+  await applyConfirmation(admin)
+  await expect(admin.getByText('已撤销', { exact: true }).first()).toBeVisible()
+  let sent = ''
+  await admin.route('**/api/v1/admin/invitations', async route => {
+    if (route.request().method() !== 'POST') return route.continue()
+    sent = route.request().headers()['x-request-id']
+    expect((await route.fetch()).status()).toBe(201)
+    await route.abort()
+  }, { times: 1 })
+  await admin.getByRole('button', { name: '生成邀请码' }).click()
+  await expect(admin.getByRole('alert')).toContainText(sent || '结果待确认')
+  const replay = admin.waitForRequest(request => request.method() === 'POST' && request.url().endsWith('/admin/invitations'))
+  await admin.getByRole('button', { name: '核对原请求' }).click()
+  expect((await replay).headers()['x-request-id']).toBe(sent)
+  await expect(admin.getByText(/凭证原文无法再次读取/)).toBeVisible()
+  await expect(admin.locator('.secret-issue')).toHaveCount(0)
+  await Promise.all([admin, player, older].map(page => page.context().close()))
+})
+
+test('3B 机器人版本冲突与待生效配置，设置和审计支持窄屏管理', async ({ browser }) => {
+  const admin = await adminPage(browser)
+  await admin.getByRole('link', { name: '机器人管理', exact: true }).click()
+  await admin.getByRole('button', { name: '创建机器人' }).click()
+  const name = 'Workspace Bot ' + randomBytes(2).toString('hex')
+  await admin.getByLabel('机器人名称').fill(name)
+  await admin.getByLabel('文字头像').fill('WB')
+  await expect(admin.getByLabel('性格').locator('option')).toHaveCount(6)
+  await expect(admin.getByLabel('难度').locator('option')).toHaveCount(3)
+  await admin.getByLabel('性格').selectOption('loose_aggressive')
+  await admin.getByLabel('难度').selectOption('hard')
+  await admin.getByRole('button', { name: '检查机器人配置' }).click()
+  await applyConfirmation(admin)
+  const row = admin.getByRole('row').filter({ hasText: name })
+  await expect(row).toContainText('松凶 · 困难')
+  const bots = await call<{ player_id: string; display_name: string; version: number; profile: { parameters: Record<string, number> } }[]>(admin, '/admin/bots?limit=100')
+  const bot = bots.find(item => item.display_name === name)!
+  const botPath = '/admin/bots/' + bot.player_id
+  await call(admin, botPath, 'PATCH', { expected_version: bot.version, parameters: { ...bot.profile.parameters, bluff: 2 } }, { status: 400 })
+  await row.getByRole('button', { name: '编辑机器人' }).click()
+  await call(admin, botPath, 'PATCH', { expected_version: bot.version, difficulty: 'easy' })
+  await admin.getByLabel('难度').selectOption('normal')
+  await admin.getByRole('button', { name: '检查机器人配置' }).click()
+  await applyConfirmation(admin)
+  await expect(admin.getByRole('alert')).toContainText('配置版本已改变')
+  await expect(admin.getByLabel('难度')).toHaveValue('easy')
+
+  const player = await activate(browser, await provision(admin, 'Bot Boundary Player'))
+  const id = await create(player.page, 'practice', { max_seats: 2, settlement_display_ms: 400 })
+  await buy(player.page, id, 1)
+  await call(player.page, endpoint(id) + '/bots', 'POST', { seat_no: 2, player_id: bot.player_id, amount: 5000 })
+  await ready(player.page, id)
+  await expect.poll(async () => (await room(player.page, id)).status).toBe('active')
+  await admin.getByLabel('性格').selectOption('tight_passive')
+  await admin.getByLabel('难度').selectOption('normal')
+  await admin.locator('summary').filter({ hasText: '高级策略参数' }).click()
+  await admin.getByLabel('提交自定义参数').check()
+  await admin.getByLabel('诈唬倾向', { exact: true }).fill('0.2')
+  await admin.getByRole('button', { name: '检查机器人配置' }).click()
+  await applyConfirmation(admin)
+  await expect(admin.getByText(/等待手牌边界生效/)).toBeVisible()
+  await expect(row).toContainText('松凶 · 简单')
+  await expect(row).toContainText('紧弱 · 普通')
+  const publicBot = await call<Record<string, unknown>>(player.page, '/players/' + bot.player_id + '/public-profile')
+  expect(publicBot).not.toHaveProperty('profile')
+  expect(JSON.stringify(publicBot)).not.toMatch(/personality|parameters|bluff|pending/)
+  await resolveHand(player.page, id, [player.page], [/^全押$/, /^跟注 /, /^过牌$/, /^弃牌$/])
+  await cleanup(player.page, id)
+
+  await admin.setViewportSize({ width: 390, height: 800 })
+  await admin.getByRole('button', { name: /管理模块/ }).click()
+  await admin.getByRole('link', { name: '系统设置', exact: true }).click()
+  const initial = admin.getByLabel('初始永久筹码')
+  const prior = await initial.inputValue()
+  await initial.fill(String(Number(prior) + 1))
+  await admin.getByRole('button', { name: '检查设置修改' }).click()
+  await applyConfirmation(admin)
+  await expect(admin.getByText('系统设置已保存。')).toBeVisible()
+  await initial.fill(prior)
+  await admin.getByRole('button', { name: '检查设置修改' }).click()
+  await applyConfirmation(admin)
+  await expect(admin.getByText('系统设置已保存。')).toBeVisible()
+  await admin.getByRole('button', { name: /管理模块/ }).click()
+  await admin.getByRole('link', { name: '审计日志', exact: true }).click()
+  await expect(admin.getByRole('row').filter({ hasText: 'settings.updated' }).first()).toBeVisible()
+  expect(await admin.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(391)
+  await Promise.all([admin, player.page].map(page => page.context().close()))
+})
+
+test('3B 钱包确认、扣款边界及响应丢失后的幂等回执', async ({ browser }) => {
+  const admin = await adminPage(browser)
+  const created = await provision(admin, 'Wallet Target')
+  const id = created.account.player_id
+  const before = await call<{ wallet: { balance: number } }>(admin, '/admin/players/' + id + '/wallet')
+  await admin.getByRole('link', { name: '筹码管理及流水' }).click()
+  await admin.getByLabel('目标 Player ID').fill(id)
+  await admin.getByRole('button', { name: '查找钱包' }).click()
+  await expect(admin.getByText(/当前钱包余额/)).toBeVisible()
+  await admin.getByLabel('调整金额').fill('1.5')
+  await admin.getByLabel('调整原因').fill('钱包幂等回归')
+  await admin.getByRole('button', { name: '检查调整' }).click()
+  await expect(admin.getByRole('alert')).toContainText('整数金额')
+  await admin.getByLabel('调整金额').fill('1234')
+  await admin.getByRole('button', { name: '检查调整' }).click()
+  await expect(admin.getByRole('dialog')).toContainText(id)
+  await expect(admin.getByRole('dialog')).toContainText('增加 1,234 筹码')
+
+  let original = ''
+  await admin.route('**/api/v1/admin/wallet-adjustments', async route => {
+    original = route.request().headers()['x-request-id']
+    expect((await route.fetch()).status()).toBe(201)
+    await route.abort()
+  }, { times: 1 })
+  await applyConfirmation(admin)
+  await expect(admin.getByRole('alert')).toContainText('原请求编号')
+  const replay = admin.waitForRequest(request => request.method() === 'POST' && request.url().endsWith('/admin/wallet-adjustments'))
+  await admin.getByRole('button', { name: '使用原请求确认结果' }).click()
+  expect((await replay).headers()['x-request-id']).toBe(original)
+  await expect(admin.getByText(/回执钱包余额/)).toBeVisible()
+  const credited = await call<{ wallet: { balance: number } }>(admin, '/admin/players/' + id + '/wallet')
+  expect(credited.wallet.balance).toBe(before.wallet.balance + 1234)
+  await admin.getByLabel('调整方向').selectOption('debit')
+  await admin.getByLabel('调整金额').fill(String(credited.wallet.balance + 1))
+  await admin.getByLabel('调整原因').fill('钱包扣款回归')
+  await admin.getByRole('button', { name: '检查调整' }).click()
+  await expect(admin.getByRole('alert')).toContainText('超过当前可用钱包余额')
+  await call(admin, '/admin/wallet-adjustments', 'POST', { player_id: id, amount: -credited.wallet.balance - 1, reason: '余额不足' }, { status: 409 })
+  await admin.getByLabel('调整金额').fill('234')
+  await admin.getByRole('button', { name: '检查调整' }).click()
+  await applyConfirmation(admin)
+  await expect(admin.getByText('钱包调整已入账。')).toBeVisible()
+  await admin.getByLabel('筛选 Player ID').fill(id)
+  await admin.getByLabel('流水类型').selectOption('ADMIN_ADJUSTMENT')
+  await admin.getByRole('button', { name: '应用筛选' }).click()
+  await expect(admin.getByRole('row').filter({ hasText: '管理员调整' })).toHaveCount(2)
+  const stats = await call<{ net_game_profit: number; admin_grants: number; admin_deductions: number }[]>(admin, '/admin/player-stats?player_id=' + id)
+  expect([stats[0].net_game_profit, stats[0].admin_grants, stats[0].admin_deductions]).toEqual([0, 1234, 234])
+  await admin.getByRole('link', { name: '玩家战绩', exact: true }).click()
+  await admin.getByLabel('筛选 Player ID').fill(id)
+  await admin.getByRole('button', { name: '应用筛选' }).click()
+  await admin.locator('summary').filter({ hasText: 'Wallet Target' }).click()
+  await expect(admin.getByText('累计游戏净盈亏', { exact: true })).toBeVisible()
+  await admin.context().close()
+})
+
+test('3B 安全关闭真实牌局，跨房间与会话读取正式历史及本人权限', async ({ browser }) => {
+  const admin = await adminPage(browser)
+  const owner = await activate(browser, await provision(admin, 'History Owner'))
+  const peer = await activate(browser, await provision(admin, 'History Peer'))
+  const id = await create(owner.page, 'normal', { max_seats: 2, settlement_display_ms: 500 })
+  await buy(owner.page, id, 1)
+  await join(peer.page, id)
+  await buy(peer.page, id, 2)
+  await ready(owner.page, id)
+  await ready(peer.page, id)
+  await expect.poll(async () => (await room(owner.page, id)).status).toBe('active')
+  const active = (await room(owner.page, id)).hand!
+  await call(admin, endpoint(id) + '/close', 'POST', {}, { status: 400 })
+  expect((await room(owner.page, id)).closing).toBe(false)
+
+  await admin.getByRole('navigation', { name: '管理模块' }).getByRole('link', { name: '房间管理', exact: true }).click()
+  await admin.getByRole('row').filter({ hasText: id }).getByRole('button', { name: '查看管理状态' }).click()
+  await expect(admin.getByText('History Owner', { exact: true })).toBeVisible()
+  await admin.getByRole('button', { name: '安全关闭房间' }).click()
+  await applyConfirmation(admin, '隔离牌局安全关闭')
+  await expect(admin.getByText(/等待安全关闭，进行中的手牌/)).toBeVisible()
+  const actor = active.acting_player_id === owner.user.player ? owner.page : peer.page
+  const concurrent = Promise.all(Array.from({ length: 6 }, () => call(admin, '/admin/ledger-transactions?limit=20')))
+  await actor.getByRole('button', { name: '弃牌', exact: true }).click()
+  await concurrent
+  await expect(admin.getByText(/服务端确认正式托管已结清/)).toBeVisible({ timeout: 10_000 })
+  const formal = await call<{ items: { hand_id: string; net_game_profit: number; net_committed: number; pot_awarded: number }[] }>(owner.page, '/hands')
+  expect(formal.items).toHaveLength(1)
+  const hand = formal.items[0]
+  expect(hand.hand_id).toBe(active.hand_id)
+  expect(hand.net_game_profit).toBe(hand.pot_awarded - hand.net_committed)
+  expect((await authWallet(owner.page)).wallet.escrow_balance).toBe(0)
+  await call(admin, '/hands/' + hand.hand_id, 'GET', undefined, { status: 404 })
+
+  const practice = await create(owner.page, 'practice', { max_seats: 2, settlement_display_ms: 500 })
+  await buy(owner.page, practice, 1)
+  await join(peer.page, practice)
+  await buy(peer.page, practice, 2)
+  await ready(owner.page, practice)
+  await ready(peer.page, practice)
+  await expect.poll(async () => (await room(owner.page, practice)).status).toBe('active')
+  await resolveHand(owner.page, practice, [owner.page, peer.page], [/^弃牌$/])
+  await cleanup(owner.page, practice)
+  expect(await call(owner.page, '/hands')).toEqual(formal)
+
+  await owner.page.getByRole('link', { name: '大厅', exact: true }).click()
+  await owner.page.getByRole('link', { name: '我的档案', exact: true }).click()
+  await expect(owner.page.getByText('正式手牌', { exact: true }).locator('..')).toContainText('1')
+  await owner.page.getByRole('link', { name: '正式对局历史' }).click()
+  await owner.page.getByRole('link', { name: /查看手牌/ }).click()
+  await expect(owner.page.getByLabel('本人历史底牌').locator('.card-face')).toHaveCount(2)
+  await expect(owner.page.getByText('未公开底牌', { exact: true })).toBeVisible()
+  await owner.page.goBack()
+  await expect(owner.page.getByRole('link', { name: /查看手牌/ })).toBeVisible()
+
+  const another = await pageFor(browser, owner.user)
+  await owner.page.getByRole('link', { name: '账号与会话' }).click()
+  await expect(owner.page.getByLabel('用户名')).toHaveAttribute('readonly', '')
+  await owner.page.getByLabel('昵称').fill('Updated history name')
+  await owner.page.getByRole('button', { name: '保存昵称' }).click()
+  await expect(owner.page.getByText('昵称已保存。')).toBeVisible()
+  await owner.page.getByText('其他会话', { exact: true }).locator('../..').getByRole('button', { name: '撤销会话' }).click()
+  await applyConfirmation(owner.page)
+  await call(another, '/auth/me', 'GET', undefined, { status: 401 })
+  const nextPassword = randomBytes(18).toString('hex')
+  await owner.page.getByLabel('当前密码').fill(owner.user.password)
+  await owner.page.getByLabel('新密码').fill(nextPassword)
+  await owner.page.getByRole('button', { name: '保存新密码' }).click()
+  await expect(owner.page.getByText('密码已修改，其他会话已撤销。')).toBeVisible()
+  await owner.page.getByRole('button', { name: '退出', exact: true }).click()
+  await login(owner.page, { ...owner.user, password: nextPassword })
+  await owner.page.setViewportSize({ width: 390, height: 800 })
+  await owner.page.goto('/profile/hands/' + hand.hand_id)
+  await expect(owner.page.getByLabel('本人历史底牌').locator('.card-face')).toHaveCount(2)
+  expect(await owner.page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(391)
+  await Promise.all([admin, owner.page, peer.page, another].map(page => page.context().close()))
 })

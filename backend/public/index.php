@@ -26,7 +26,7 @@ try {
     $loopback = getenv('METPOKER_TEST_LOOPBACK') === '1' && in_array($environment, ['testing', 'development'], true);
     $api = new Api(
         new Endpoints($services->auth, $services->identity, $services->funds, $services->history,
-            $services->settings, $services->bots, $services->audit, $services->clock),
+            $services->settings, $services->bots, $services->audit, $services->clock, $services->adminRead),
         $services->auth,
         $services->rateLimiter,
         new RequestDedup($services->store, $services->clock, $services->requestKey),

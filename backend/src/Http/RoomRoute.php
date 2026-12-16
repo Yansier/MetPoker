@@ -45,7 +45,7 @@ final readonly class RoomRoute
             ['POST', self::ROOM . '/close', 'room.close', 200, [], self::VERSION],
             ['POST', self::ROOM . '/ws-tickets', 'room.ws_ticket', 201],
             ['GET', '/api/v1/admin/rooms', 'room.admin.list', 200, [], [], null, true],
-            ['POST', '/api/v1/admin/rooms/([^/]+)/close', 'room.close', 200, [], ['reason' => 'reason'] + self::VERSION, null, true],
+            ['POST', '/api/v1/admin/rooms/([^/]+)/close', 'room.close', 200, ['reason' => 'reason'], self::VERSION, null, true],
         ];
         foreach ($table as $entry) {
             if ($entry[0] !== $method || preg_match('~^' . $entry[1] . '$~D', $path, $matches) !== 1) {

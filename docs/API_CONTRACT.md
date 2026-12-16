@@ -29,7 +29,7 @@ Phase 2A 要求修改请求使用 `X-CSRF-Token`、精确匹配允许的 Origin�
 | `POST /auth/reset-session` | 预认证 | 用 reset_credential 一次性兑换 U 会话，期限不超过原凭证 |
 | `POST /auth/change-password` | U/P | P 提交 current_password/new_password。U 仅提交 new_password，使用已兑换授权。校验失败可在有效期内重试，成功后撤销旧授权并轮换完整会话 |
 | `POST /auth/reauthenticate` | P | 提交 `password`，轮换会话并记录近期重新认证 |
-| `GET /auth/me` | U/P | 最小账号状态、must_change_password；U 不返回游戏/钱包入口数据 |
+| `GET /auth/me` | U/P | 被动检查最小账号状态、must_change_password。P 额外返回自己的非凭证 `session_id` 及 `recent_auth_seconds`，供前端清理和近期认证提示。该检查不刷新空闲期限，U 沿用最小投影 |
 | `GET /auth/sessions` | P/Self | 自己的活跃完整会话安全元数据 |
 | `DELETE /auth/sessions/{id}` | P/Self | 撤销指定自己的会话 |
 | `POST /guest-sessions` | 预认证且开关启用，当前无 P 或 U | `display_name`，创建短时游客会话与临时 Guest Player。已有有效 P 返回 `409 ACTIVE_PLAYER_SESSION`，保留原会话与 CSRF Cookie |
@@ -91,7 +91,7 @@ P 的成功房间查询、合法命令、已授权重放、游戏动作和主动
 | `PATCH /players/me` | P | 仅可改展示昵称等白名单字段并审计；登录用户名和 Player ID 不可改 |
 | `GET /players/{id}/public-profile` | P | 公开展示资料和游戏统计白名单，牌型来自实际亮牌。机器人公开 difficulty；管理增减与内部版本仅在授权的正式统计视图可见 |
 | `GET /wallet/me/transactions` | P | 自己的正式资金流水；不混入练习筹码 |
-| `GET /hands` | P | 自己参与的正式手历史，cursor 分页 |
+| `GET /hands` | P | 自己参与的正式手历史，cursor 分页，包含本人实际 `net_committed`、派奖和净盈亏 |
 | `GET /hands/{id}` | 注册真人参与者；A 仍按参与关系 | 公共事件、实际公开牌，以及请求者本人加密保存的私牌；A 未参与时无他人私牌 |
 
 历史将 `public_revealed_cards` 与 `my_private_hole_cards` 分离投影。后一字段仅对该有效正式手的注册真人本人解密；机器人未公开牌、作废手私牌和剩余牌堆不存在可查询记录。
@@ -102,17 +102,20 @@ P 的成功房间查询、合法命令、已授权重放、游戏动作和主动
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET/POST /admin/accounts` | 查询/创建账号，创建接受 `username`、`display_name`、`role`，首次响应包含一次性 `reset_credential` |
+| `GET /admin/overview` | 单次一致查询返回全库账号与机器人计数、开放的普通房和练习房计数、永久钱包余额、正式托管和总资产 |
+| `GET/POST /admin/accounts` | 查询/创建账号。列表带 `wallet_balance`。创建接受 `username`、`display_name`、`role`，首次响应包含一次性 `reset_credential` |
 | `PATCH /admin/accounts/{id}/status` | 禁用/解禁，要求理由。禁用会撤销会话。试图禁用最后一个 `status=active` 的管理员时返回 `409 LAST_ACTIVE_ADMIN`，账号、授权和既有会话保持有效 |
 | `POST /admin/accounts/{id}/password-reset` | 生成一次性重置流程，撤销全部旧会话，置 must_change_password |
 | `GET/POST /admin/invitations` | 查询安全元数据或签发单次邀请，原始码只在首次签发返回 |
 | `DELETE /admin/invitations/{id}` | 撤销指定邀请 |
 | `GET/POST /admin/bots`, `PATCH /admin/bots/{id}` | 查看/创建/配置 Bot。PATCH 提交 `expected_version`。有活跃手时配置版本待生效，由 Phase 2B 在手末调度 |
 | `POST /admin/wallet-adjustments` | player_id、amount（正/负）、reason；只改钱包、不可改 escrow |
+| `GET /admin/players/{id}/wallet` | 管理确认所需的永久玩家标识、昵称、类型及钱包、托管和总资产 |
 | `GET /admin/ledger-transactions` | 按 player/type/time 查询正式流水 |
-| `GET /admin/player-stats` | 真人/机器人正式统计 |
+| `GET /admin/player-stats` | 真人/机器人正式统计，包含展示昵称与玩家类型，按 player_id 及 offset 分页 |
 | `GET /admin/rooms` | 经权威进程提供活跃房与在线人数只读投影 |
-| `POST /admin/rooms/{id}/close` | 提交受审计的安全关闭请求，已有手牌继续结算 |
+| `GET /admin/rooms/{id}` | 已持久化的房间状态、房主、有效座位、容量、是否有密码保护及正式托管余额。练习房托管为 null。关闭后仍可核对结果 |
+| `POST /admin/rooms/{id}/close` | 必须提交 `reason`。已认证管理员，包括同时担任房主的管理员，提交受审计的安全关闭请求，已有手牌继续结算 |
 | `GET/PATCH /admin/settings` | 白名单为 `registration_open`、`guests_enabled`、`initial_chips` |
 | `GET /admin/audit-logs` | 只读管理员审计 |
 
@@ -145,6 +148,7 @@ POST /api/v1/admin/wallet-adjustments
 | 400 | `VALIDATION_ERROR` | 格式/范围错误 |
 | 401 | `AUTH_REQUIRED`, `AUTH_INVALID_CREDENTIALS` | 未认证/登录失败 |
 | 403 | `FORBIDDEN`, `ACCOUNT_DISABLED`, `PASSWORD_CHANGE_REQUIRED` | 身份有效但无权 |
+| 403 | `REAUTHENTICATION_REQUIRED` | 管理员需要重新验证密码 |
 | 404 | `RESOURCE_NOT_FOUND` | 不存在或为防枚举而隐藏 |
 | 409 | `VERSION_CONFLICT`, `ROOM_STATE_CONFLICT`, `INSUFFICIENT_WALLET_BALANCE`, `IDEMPOTENCY_KEY_REUSED` | 状态冲突 |
 | 409 | `LAST_ACTIVE_ADMIN` | 禁用会使活跃管理员数降为零 |

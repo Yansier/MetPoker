@@ -6,6 +6,7 @@ namespace MetPoker\Tests\Integration;
 
 use MetPoker\Application\Persistence\Clock;
 use MetPoker\Application\Persistence\RequestDedup;
+use MetPoker\Application\Realtime\RoomService;
 use MetPoker\Http\Api;
 use MetPoker\Http\Endpoints;
 use MetPoker\Http\Request;
@@ -106,6 +107,69 @@ final class HttpApiTest extends TestCase
             self::assertSame(0, $this->services->store->one('SELECT count(*) AS count FROM ' . $table)['count']);
         }
         self::assertNull($this->services->store->one('SELECT request_id FROM request_dedup WHERE request_id = ?', ['guest-while-player']));
+    }
+
+    public function testAdministrativeReadModelsRequireRecentAdminAndExcludeTemporaryFunds(): void
+    {
+        [$admin, $password, $account] = $this->admin();
+        $who = $this->services->auth->principal($admin[Endpoints::SESSION]);
+        $rooms = new RoomService($this->services->store, $this->services->funds, $this->clock, $this->services->ids, $this->services->bots);
+        $room = $rooms->command($who, 'room.create', null, ['type' => 'normal', 'password' => self::password()], 'admin-read-room')['room_id'];
+        $rooms->command($who, 'room.seat', $room, ['seat_no' => 1, 'amount' => 5_000], 'admin-read-buy');
+        $guest = [];
+        $this->request($guest, 'GET', '/auth/csrf');
+        $this->request($guest, 'POST', '/guest-sessions', ['display_name' => 'Guest owner']);
+        $visitor = $this->services->auth->principal(null, $guest[Endpoints::GUEST]);
+        $practice = $rooms->command($visitor, 'room.create', null, ['type' => 'practice'], 'admin-read-practice')['room_id'];
+        $rooms->command($visitor, 'room.seat', $practice, ['seat_no' => 1, 'amount' => 5_000], 'admin-read-practice-buy');
+        $walletPath = '/admin/players/' . $account['player_id'] . '/wallet';
+        $paths = ['/admin/overview', '/admin/rooms/' . $room, $walletPath];
+        $anonymous = [];
+        foreach ($paths as $path) {
+            self::assertSame(401, $this->request($anonymous, 'GET', $path)->status);
+            self::assertSame(403, $this->request($guest, 'GET', $path)->status);
+        }
+        $overview = $this->data($this->request($admin, 'GET', '/admin/overview'));
+        self::assertSame([1, 1, 0, 1, 1, 95_000, 5_000, 100_000], [
+            $overview['accounts'], $overview['active_accounts'], $overview['disabled_accounts'],
+            $overview['normal_rooms'], $overview['practice_rooms'], $overview['wallet_balance'],
+            $overview['escrow_balance'], $overview['total_assets'],
+        ]);
+        $summary = $this->data($this->request($admin, 'GET', '/admin/rooms/' . $room));
+        self::assertSame($account['player_id'], $summary['owner_player_id']);
+        self::assertSame(1, $summary['occupied_seats']);
+        self::assertTrue($summary['has_password']);
+        self::assertSame(5_000, $summary['escrow_balance']);
+        foreach (['password_hash', 'config_json', 'hand', 'hole_cards'] as $field) {
+            self::assertArrayNotHasKey($field, $summary);
+        }
+        $practiceSummary = $this->data($this->request($admin, 'GET', '/admin/rooms/' . $practice));
+        self::assertSame('Guest owner', $practiceSummary['owner_name']);
+        self::assertNull($practiceSummary['escrow_balance']);
+        $wallet = $this->data($this->request($admin, 'GET', $walletPath));
+        self::assertSame(95_000, $wallet['wallet']['balance']);
+        $accounts = $this->data($this->request($admin, 'GET', '/admin/accounts'));
+        self::assertSame(95_000, $accounts['items'][0]['wallet_balance']);
+        self::assertArrayNotHasKey('password_hash', $accounts['items'][0]);
+
+        $initial = $this->data($this->request($admin, 'GET', '/auth/me'));
+        self::assertSame(900, $initial['recent_auth_seconds']);
+        $this->clock->time += 900;
+        foreach ($paths as $path) {
+            $this->assertCode('REAUTHENTICATION_REQUIRED', $this->request($admin, 'GET', $path));
+        }
+        self::assertSame(0, $this->data($this->request($admin, 'GET', '/auth/me'))['recent_auth_seconds']);
+        self::assertSame(200, $this->request($admin, 'POST', '/auth/reauthenticate', ['password' => $password])->status);
+        $renewed = $this->data($this->request($admin, 'GET', '/auth/me'));
+        self::assertNotSame($initial['session_id'], $renewed['session_id']);
+        self::assertSame(900, $renewed['recent_auth_seconds']);
+        self::assertSame(200, $this->request($admin, 'GET', '/admin/overview')->status);
+        $seen = $this->clock->time;
+        $this->clock->time += 86_399;
+        self::assertSame(200, $this->request($admin, 'GET', '/auth/me')->status);
+        self::assertSame($seen, $this->services->store->one('SELECT last_seen_at FROM sessions WHERE id=?', [$renewed['session_id']])['last_seen_at']);
+        ++$this->clock->time;
+        self::assertSame(401, $this->request($admin, 'GET', '/auth/me')->status);
     }
 
     public function testGuestCreationReplayRechecksTheCurrentPlayerSession(): void
@@ -402,7 +466,7 @@ final class HttpApiTest extends TestCase
     private function newApi(string $origin, bool $loopback = false): Api
     {
         $s = $this->services;
-        return new Api(new Endpoints($s->auth, $s->identity, $s->funds, $s->history, $s->settings, $s->bots, $s->audit, $s->clock),
+        return new Api(new Endpoints($s->auth, $s->identity, $s->funds, $s->history, $s->settings, $s->bots, $s->audit, $s->clock, $s->adminRead),
             $s->auth, $s->rateLimiter, new RequestDedup($s->store, $s->clock, $s->requestKey), $s->audit, $origin, $loopback);
     }
 

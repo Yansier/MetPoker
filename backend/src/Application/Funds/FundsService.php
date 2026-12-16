@@ -292,14 +292,15 @@ final class FundsService
         $params = ['limit' => $limit, 'offset' => $offset];
         $filter = '';
         if ($playerId !== null) {
-            $filter = ' WHERE player_id=:player';
+            $filter = ' WHERE s.player_id=:player';
             $params['player'] = $playerId;
         }
         $rows = $this->store->all(
-            'SELECT player_id FROM player_stats' . $filter . ' ORDER BY player_id LIMIT :limit OFFSET :offset',
+            'SELECT s.player_id,p.display_name,p.kind FROM player_stats s JOIN players p ON p.id=s.player_id'
+                . $filter . ' ORDER BY s.player_id LIMIT :limit OFFSET :offset',
             $params,
         );
-        return array_map(fn (array $row): array => $this->statistics($row['player_id']), $rows);
+        return array_map(fn (array $row): array => [...$row, ...$this->statistics($row['player_id'])], $rows);
     }
 
     /** @return array{wallet_total:int,escrow_total:int,issued_total:int,transaction_count:int} */

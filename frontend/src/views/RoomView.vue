@@ -73,6 +73,12 @@ let channel: RoomChannel | null = null
 let epoch = 0
 let lastWalletKey = ''
 const timer = setInterval(() => { now.value = performance.now() }, 100)
+watch(() => identity.current, (current, previous) => {
+  if (current.kind === 'player' && previous.kind === 'player' && current.id === previous.id && current.session !== previous.session) {
+    discardPrivate()
+    channel?.reconnect()
+  }
+}, { flush: 'sync' })
 
 const closed = computed(() => room.value?.status === 'closed' || room.value?.status === 'quarantined')
 const live = computed(() => connection.value === 'live' && !closed.value)
@@ -249,10 +255,15 @@ function roomUpdate(update: Update) {
 }
 async function socketError(code: string, token: number) {
   if (code === 'AUTH_REQUIRED') {
+    const previous = identity.current
     try { await identity.refresh() } catch { /* Clear the private view while authorization is uncertain. */ }
     if (token !== epoch) return
     if (!player.value) { identity.expire(); return }
     if (leaveRequested.value) { await router.push('/'); return }
+    const current = identity.current
+    if (previous.kind === 'player' && current.kind === 'player' && previous.id === current.id && previous.session !== current.session) {
+      return
+    }
     tell('房间权限已失效，请返回大厅或重新加入。', true)
     return
   }

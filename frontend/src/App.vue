@@ -3,6 +3,7 @@ import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { errorLabel } from './api/client'
 import { playable, useIdentity } from './stores/identity'
+import { announceSessionChange } from './stores/sessionEvents'
 import { chips } from './utils/poker'
 
 const identity = useIdentity()
@@ -21,6 +22,7 @@ async function logout() {
   message.value = ''
   try {
     await identity.logout()
+    announceSessionChange()
     await router.replace('/login')
   } catch (error) {
     message.value = errorLabel(error)
@@ -36,7 +38,11 @@ async function logout() {
         <span class="brand-mark" aria-hidden="true">♠</span>
         <span>Met<span class="brand-accent">Poker</span></span>
       </RouterLink>
-      <nav v-if="playable(identity.current)" aria-label="主导航"><RouterLink to="/">大厅</RouterLink></nav>
+      <nav v-if="playable(identity.current)" class="primary-nav" aria-label="主导航">
+        <RouterLink to="/">大厅</RouterLink>
+        <RouterLink v-if="identity.current.kind === 'player'" to="/profile">我的档案</RouterLink>
+        <RouterLink v-if="identity.current.kind === 'player' && identity.current.role === 'admin'" to="/admin">管理后台</RouterLink>
+      </nav>
       <div v-if="identity.current.kind !== 'anonymous'" class="account-bar">
         <span v-if="identity.current.kind === 'player'" class="wallet"><i class="chip-icon" aria-hidden="true"></i><strong>{{ chips(identity.current.wallet) }}</strong><small>Chips</small></span>
         <span v-if="'name' in identity.current" class="account-name">{{ identity.current.name }}</span>

@@ -4,7 +4,7 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ## 当前状态
 
-Phase 3A.2.1 已交付，等待 Met 最终复审及项目所有者实际游戏体验验收。[前端与本地预览](docs/FRONTEND.md) · [阶段报告](docs/reviews/PHASE_3A_2_1_REPORT.md)
+Phase 3A 系列已通过 Met 最终复审及项目所有者实际游戏体验验收。Phase 3B 已交付，等待 Met 远程架构与代码审查及项目所有者体验验收。[前端与本地预览](docs/FRONTEND.md) · [Phase 3B 报告](docs/reviews/PHASE_3B_REPORT.md)
 
 ## 技术栈
 
@@ -30,7 +30,7 @@ backend/                 Composer 项目
   tests/                 PHPUnit 单元、模拟及 SQLite/HTTP 集成
 database/migrations/     版本化 SQLite 迁移
 var/                     本地运行数据，Git 忽略，于 Web 根目录之外
-frontend/src/            Vue 前端的预留目录
+frontend/src/            Vue 大厅、牌桌、个人档案及管理后台
 docs/                    产品、架构、协议、安全与验收契约
 ```
 

@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, errorLabel, write } from '../api/client'
 import { playable, useIdentity } from '../stores/identity'
+import { announceSessionChange } from '../stores/sessionEvents'
 import PokerCard from '../components/poker/PokerCard.vue'
 
 const identity = useIdentity()
@@ -37,10 +38,11 @@ async function enter() {
     } else {
       await api(write('POST', '/auth/login', { username, password }, true))
     }
+    announceSessionChange()
     await identity.refresh()
     if (playable(identity.current)) {
       const next = route.query.next
-      await router.replace(typeof next === 'string' && next.startsWith('/rooms/') ? next : '/')
+      await router.replace(typeof next === 'string' && /^\/(?:rooms\/|profile(?:\/|$)|admin(?:\/|$))/.test(next) ? next : '/')
     } else if (!restricted.value) {
       notice.value = '请重新发起登录或兑换。'
     }

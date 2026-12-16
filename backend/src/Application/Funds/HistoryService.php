@@ -104,7 +104,7 @@ final class HistoryService
     private static function ownSelect(): string
     {
         return "SELECT h.id,h.room_id,h.started_at,h.completed_at,h.end_reason,h.button_seat,
-                       h.board_json,h.public_events_json,hp.opening_stack,hp.final_stack,hp.net_game_profit,hp.pot_awarded
+                       h.board_json,h.public_events_json,hp.opening_stack,hp.final_stack,hp.net_game_profit,hp.pot_awarded,hp.net_committed
                 FROM hands h JOIN hand_participants hp ON hp.hand_id=h.id
                              JOIN players p ON p.id=hp.player_id
                 WHERE hp.player_id=:player AND p.kind='human' AND h.type='normal' AND h.status='SETTLED'";
@@ -124,6 +124,7 @@ final class HistoryService
             'end_reason' => $row['end_reason'],
             'opening_stack' => $row['opening_stack'], 'final_stack' => $row['final_stack'],
             'net_game_profit' => $row['net_game_profit'], 'pot_awarded' => $row['pot_awarded'],
+            'net_committed' => $row['net_committed'],
         ];
     }
 

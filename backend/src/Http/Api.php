@@ -117,7 +117,7 @@ final class Api
         $session = $request->cookie(Endpoints::SESSION);
         $guest = $request->cookie(Endpoints::GUEST);
         $preauth = $request->cookie(Endpoints::PREAUTH);
-        $current = $this->auth->principal($session, $guest, $preauth);
+        $current = $this->auth->principal($session, $guest, $preauth, touchSession: $route->name !== 'auth_me');
         if ($current?->kind === 'restricted' && !in_array($route->name, self::U_ROUTES, true)) {
             throw new ApplicationError('PASSWORD_CHANGE_REQUIRED', 403);
         }

@@ -234,8 +234,14 @@ final class AuthService
 
     public function me(Principal $principal): array
     {
-        $account = IdentityRows::requireSession($this->store, $principal, $this->clock->now(), true);
-        return IdentityRows::account($account, $account['kind'] === 'U');
+        $now = $this->clock->now();
+        $account = IdentityRows::requireSession($this->store, $principal, $now, true);
+        $view = IdentityRows::account($account, $account['kind'] === 'U');
+        if ($account['kind'] === 'U') {
+            return $view;
+        }
+        return [...$view, 'session_id' => $account['session_id'], 'recent_auth_seconds' => $account['reauthenticated_at'] === null
+            ? 0 : max(0, $account['reauthenticated_at'] + IdentityRows::RECENT - $now)];
     }
 
     public function sessions(Principal $principal, int $limit = 25, int $offset = 0): array

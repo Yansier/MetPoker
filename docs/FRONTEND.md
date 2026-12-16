@@ -45,6 +45,14 @@ Set-Location ..
 
 浏览器只持久化结算模式。详情按需读取并在内存中保存，断线先清理详情，再按当前授权读取仍在近期记录中的原手。切换身份或房间、关闭弹窗、选择别的手牌或原手移出缓存都会使先前请求失效。[Phase 3A.2.1 报告](reviews/PHASE_3A_2_1_REPORT.md)
 
+## 管理后台和个人档案
+
+注册账号通过顶栏「我的档案」进入 `/profile`。概览展示永久钱包、正式托管、总资产及正式统计。「正式对局历史」读取本人已提交历史，可离开房间后查看公牌、已公开赢家底牌、本人底牌及分池账目。「筹码流水」和「账号与会话」提供分页、昵称、改密和撤销本人会话。
+
+服务端确认的管理员可通过顶栏进入 `/admin`。工作台含概览、玩家、邀请、机器人、筹码、房间、正式战绩、系统设置和审计。近期验证过期后在当前页面重输密码，浏览器接收新的会话和 CSRF Cookie。旧管理视图按会话及模块释放。签发结果只在当前页面内存中短暂显示，可复制并关闭。钱包调整的待确认请求在当前后台会话界面保留，按原编号及原始参数重试。
+
+本地试玩使用已有的管理员凭证。在本机以 `./scripts/dev-start.ps1 -ShowAdmin` 读取。[Phase 3B 报告](reviews/PHASE_3B_REPORT.md)
+
 ## 验证
 
 从 `frontend` 运行 `npm run typecheck`、`npm test`、`npm run e2e`、`npm run build` 和 `npm audit`。Playwright 启动独立的 SQLite、PHP HTTP、Workerman 和 Vite。未启用 PHP PATH 时给测试进程设置 `METPOKER_PHP`，指向实际 PHP 可执行文件。测试库与预览库独立。完整实测见 [Phase 3A 报告](reviews/PHASE_3A_REPORT.md)。

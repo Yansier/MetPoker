@@ -201,7 +201,7 @@ final class RoomService
             }
             return;
         }
-        if ($type === 'room.close' && !$this->isOwner($actor, $room)) {
+        if ($type === 'room.close' && (isset($payload['reason']) || !$this->isOwner($actor, $room))) {
             IdentityRows::requireAdmin($this->store, $actor, $this->clock->now());
             return;
         }
@@ -568,10 +568,15 @@ final class RoomService
 
     private function closeAs(Principal $actor, array $room, array $payload, string $requestId): array
     {
+        $administrative = isset($payload['reason']) || !$this->isOwner($actor, $room);
+        $reason = $payload['reason'] ?? null;
+        if ($administrative && (!is_string($reason) || trim($reason) === '')) {
+            throw new ApplicationError('VALIDATION_ERROR', 400, ['field' => 'reason']);
+        }
         $result = $this->closeRoom($room);
-        if (!$room['closing_requested'] && !$this->isOwner($actor, $room)) {
+        if (!$room['closing_requested'] && $administrative) {
             (new Audit($this->store, $this->clock, $this->ids))->record('account', $actor->accountId, 'room.close_requested',
-                'room', $room['id'], ['reason' => $payload['reason'] ?? null], $requestId);
+                'room', $room['id'], ['reason' => $reason], $requestId);
         }
         return $result;
     }

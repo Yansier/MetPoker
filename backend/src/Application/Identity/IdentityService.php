@@ -115,9 +115,14 @@ final class IdentityService
     {
         IdentityRows::requireAdmin($this->store, $admin, $this->clock->now());
         $limit = self::limit($limit);
-        $rows = $this->store->all(IdentityRows::ACCOUNT_SELECT . ' WHERE a.id > ? ORDER BY a.id LIMIT ?', [$cursor ?? '', $limit + 1]);
+        $rows = $this->store->all(
+            'SELECT a.*,w.balance AS wallet_balance FROM (' . IdentityRows::ACCOUNT_SELECT . ') a
+             JOIN wallets w ON w.player_id=a.player_id WHERE a.account_id > ? ORDER BY a.account_id LIMIT ?',
+            [$cursor ?? '', $limit + 1],
+        );
         return self::page($rows, $limit, 'account_id', static fn (array $row): array => [
             ...IdentityRows::account($row), 'display_name' => $row['display_name'], 'created_at' => $row['created_at'], 'updated_at' => $row['updated_at'],
+            'wallet_balance' => $row['wallet_balance'],
         ]);
     }
 

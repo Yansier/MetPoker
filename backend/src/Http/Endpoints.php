@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MetPoker\Http;
 
+use MetPoker\Application\Admin\AdminReadService;
 use MetPoker\Application\Admin\BotAdminService;
 use MetPoker\Application\Admin\SettingsService;
 use MetPoker\Application\ApplicationError;
@@ -33,6 +34,7 @@ final class Endpoints
         private readonly BotAdminService $bots,
         private readonly Audit $audit,
         private readonly Clock $clock,
+        private readonly AdminReadService $adminRead,
     ) {
     }
 
@@ -71,6 +73,12 @@ final class Endpoints
             'hand_list' => $this->history->listHands(self::player($who), $query['limit'], $query['cursor']),
             'hand_detail' => $this->history->handDetail(self::player($who), self::resource($route))
                 ?? throw new ApplicationError('RESOURCE_NOT_FOUND', 404),
+            'admin_overview' => $this->adminRead->overview(),
+            'admin_room' => $this->adminRead->room(self::resource($route)),
+            'admin_wallet' => [
+                ...$this->identity->publicProfile(self::resource($route)),
+                'wallet' => $this->funds->wallet(self::resource($route)),
+            ],
             'admin_accounts' => $this->identity->accounts($who, $query['cursor'], $query['limit']),
             'invitations' => $this->identity->invitations($who, $query['cursor'], $query['limit']),
             'bots' => $this->bots->list($query['limit'], $query['offset']),

@@ -97,6 +97,8 @@ final class RoomServiceTest extends TestCase
         $this->reject('FORBIDDEN', fn () => $this->call($this->owner, 'room.config', $room, ['action_seconds' => 3]));
         $this->reject('FORBIDDEN', fn () => $this->call($owner, 'room.bot.add', $room,
             ['player_id' => $other->playerId, 'seat_no' => 2]));
+        $this->reject('VALIDATION_ERROR', fn () => $this->call($this->owner, 'room.close', $room));
+        self::assertFalse($this->rooms->snapshot($owner, $room)['closing']);
         $close = $this->call($this->owner, 'room.close', $room, ['reason' => 'Room fixture']);
         self::assertSame('queued', $close['outcome']);
         $audit = $this->store->one("SELECT actor_account_id FROM admin_audit_logs WHERE action='room.close_requested' AND target_id=?", [$room]);
@@ -104,6 +106,20 @@ final class RoomServiceTest extends TestCase
         $this->endBoundary($room);
         self::assertSame('closed', $this->rooms->snapshot($owner, $room)['status']);
         self::assertSame(100_000, $this->services->funds->wallet($owner->playerId)['balance']);
+    }
+
+    public function testAdministrativeCloseOfOwnRoomAuditsReasonAndRequiresCurrentReauthentication(): void
+    {
+        $managed = $this->create($this->owner, 'normal');
+        self::assertSame('queued', $this->call($this->owner, 'room.close', $managed, ['reason' => 'Review own room'])['outcome']);
+        $audit = $this->store->one("SELECT summary_json FROM admin_audit_logs WHERE action='room.close_requested' AND target_id=?", [$managed]);
+        self::assertSame('Review own room', json_decode($audit['summary_json'], true, flags: JSON_THROW_ON_ERROR)['reason']);
+        $room = $this->create($this->owner, 'normal');
+        $this->clock->seconds += 900;
+        $this->reject('REAUTHENTICATION_REQUIRED', fn () => $this->call($this->owner, 'room.close', $room, ['reason' => 'Review own room']));
+        self::assertFalse($this->rooms->snapshot($this->owner, $room)['closing']);
+        self::assertSame('queued', $this->call($this->owner, 'room.close', $room)['outcome']);
+        self::assertNull($this->store->one("SELECT id FROM admin_audit_logs WHERE action='room.close_requested' AND target_id=?", [$room]));
     }
 
     public function testPracticeWalletIsolationAndGlobalPermanentSeat(): void
