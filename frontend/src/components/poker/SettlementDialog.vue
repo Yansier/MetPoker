@@ -7,7 +7,7 @@ import PokerCard from './PokerCard.vue'
 import RankDisplay from './RankDisplay.vue'
 
 const props = defineProps<{ handId: string; detail: SettlementDetail | null; problem: string; live: boolean;
-  liveState: { text: string; urgent: boolean }; newer: string }>()
+  liveState: { text: string; urgent: boolean }; latest: string; expired: boolean }>()
 const emit = defineEmits<{ close: []; latest: [hand: string] }>()
 const dialog = ref<HTMLDialogElement>()
 const scroll = ref<HTMLElement>()
@@ -89,7 +89,7 @@ const result = computed(() => {
       <footer class="settlement-dialog-footer">
         <div class="settlement-live" :class="{ urgent: liveState.urgent }" aria-label="当前牌桌状态">{{ liveState.text }}</div>
         <span class="settlement-announcement" aria-live="polite">{{ liveState.urgent ? '轮到你行动' : '' }}</span>
-        <button v-if="newer" class="btn btn-quiet compact" @click="emit('latest', newer)">查看新结算</button>
+        <button v-if="latest" class="btn btn-quiet compact" @click="emit('latest', latest)">{{ expired ? '查看最近结算' : '查看新结算' }}</button>
         <button class="btn btn-primary compact" @click="emit('close')">返回牌桌</button>
       </footer>
     </dialog>

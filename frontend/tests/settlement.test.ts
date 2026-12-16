@@ -25,7 +25,8 @@ describe('settlement display', () => {
   })
 
   it('keeps only the selected response and clears private content across seat or session changes', async () => {
-    const access = ref<SettlementAccess | null>({ room: 'r', player: 'p', seat: 7 })
+    const recentHands = ['a', 'b', 'old'].map(hand_id => ({ hand_id }))
+    const access = ref<SettlementAccess | null>({ room: 'r', player: 'p', seat: 7, recentHands })
     const replies: ((value: SettlementDetail) => void)[] = []
     const fetch = vi.fn(() => new Promise<SettlementDetail>(resolve => replies.push(resolve)))
     const scope = effectScope()
@@ -37,17 +38,17 @@ describe('settlement display', () => {
       replies[1]({ ...publicView('b'), personal: { ...own, hole_cards: [...own.hole_cards] } })
       await Promise.resolve()
       expect(view.detail.value?.personal?.hole_cards).toEqual(['AS', 'AD'])
-      access.value = { room: 'r', player: 'p', seat: 7 }
+      access.value = { room: 'r', player: 'p', seat: 7, recentHands }
       expect(fetch).toHaveBeenCalledTimes(2)
       access.value = null
       expect(view.detail.value).toBeNull()
       expect(view.selected.value).toBe('b')
-      access.value = { room: 'r', player: 'p', seat: null }
+      access.value = { room: 'r', player: 'p', seat: null, recentHands }
       replies[2]({ ...publicView('b'), personal: { ...own, hole_cards: [...own.hole_cards] } })
       await Promise.resolve()
       expect(view.detail.value).toEqual(publicView('b'))
       view.open('old')
-      access.value = { room: 'another', player: 'q', seat: 1 }
+      access.value = { room: 'another', player: 'q', seat: 1, recentHands: [{ hand_id: 'old' }] }
       replies[3]({ ...publicView('old'), personal: { ...own, hole_cards: [...own.hole_cards] } })
       replies[4](publicView('old', 'another'))
       await Promise.resolve()
@@ -57,10 +58,45 @@ describe('settlement display', () => {
     } finally { scope.stop() }
   })
 
+  it('follows the authorized commit order and drops an in-flight detail after eviction', async () => {
+    const recentHands = (ids: string[]) => ids.map(hand_id => ({ hand_id }))
+    const access = ref<SettlementAccess | null>({ room: 'r', player: 'p', seat: 7, recentHands: recentHands(['z-first', 'a-second']) })
+    const replies: ((value: SettlementDetail) => void)[] = []
+    const fetch = vi.fn(() => new Promise<SettlementDetail>(resolve => replies.push(resolve)))
+    const scope = effectScope()
+    try {
+      const view = scope.run(() => useSettlementDetails(() => access.value, fetch))!
+      view.open('z-first')
+      expect(view.latest.value).toBe('a-second')
+      access.value = { ...access.value!, recentHands: recentHands(['z-first', 'a-second', 'z-third']) }
+      expect(view.latest.value).toBe('z-third')
+      expect(view.selected.value).toBe('z-first')
+      expect(fetch).toHaveBeenCalledTimes(1)
+      view.open('z-third')
+      expect(view.latest.value).toBe('')
+      access.value = null
+      expect(view.latest.value).toBe('')
+      expect(view.expired.value).toBe(false)
+      access.value = { room: 'r', player: 'p', seat: 7, recentHands: recentHands(['z-third', 'x-fourth']) }
+      expect(view.latest.value).toBe('x-fourth')
+      expect(view.selected.value).toBe('z-third')
+      expect(fetch).toHaveBeenCalledTimes(3)
+      access.value = { ...access.value, recentHands: recentHands(['x-fourth']) }
+      expect(view.expired.value).toBe(true)
+      expect(view.problem.value).toMatch(/不在房间的近期/)
+      expect(view.latest.value).toBe('x-fourth')
+      replies[2]({ ...publicView('z-third'), personal: { ...own, hole_cards: [...own.hole_cards] } })
+      await Promise.resolve()
+      expect(view.detail.value).toBeNull()
+      access.value = { ...access.value, recentHands: [] }
+      expect(view.latest.value).toBe('')
+    } finally { scope.stop() }
+  })
+
   it('explains expiry and translates the evaluator tiebreak fields', async () => {
     const scope = effectScope()
     try {
-      const model = scope.run(() => useSettlementDetails(() => ({ room: 'r', player: 'p', seat: 1 }),
+      const model = scope.run(() => useSettlementDetails(() => ({ room: 'r', player: 'p', seat: 1, recentHands: [{ hand_id: 'expired' }] }),
         async () => { throw new ApiError('RESOURCE_NOT_FOUND', 404) }))!
       model.open('expired')
       await Promise.resolve()

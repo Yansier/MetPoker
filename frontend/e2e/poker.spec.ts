@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import type { Browser, Page } from '@playwright/test'
+import type { Browser, Page, WebSocketRoute } from '@playwright/test'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { Room, SettlementDetail } from '../src/types'
@@ -79,6 +79,28 @@ async function create(page: Page, type = 'normal', configure: Record<string, unk
   return room_id
 }
 const room = (page: Page, id: string) => call<Room>(page, endpoint(id))
+type SnapshotFrame = { type: 'room.snapshot'; room_id: string; server_time: string; payload: Room }
+async function holdRoomSnapshots(page: Page) {
+  let socket: WebSocketRoute
+  const gate = {
+    hold: false,
+    latest: undefined as SnapshotFrame | undefined,
+    send: (frame: SnapshotFrame | { type: string }) => socket.send(JSON.stringify(frame)),
+  }
+  await page.routeWebSocket('**/ws', client => {
+    socket = client
+    const server = client.connectToServer()
+    server.onMessage(message => {
+      const data = JSON.parse(String(message))
+      if (data.type === 'room.snapshot') {
+        gate.latest = data as SnapshotFrame
+        if (gate.hold) return
+      }
+      client.send(message)
+    })
+  })
+  return gate
+}
 const authWallet = (page: Page) => call<{ wallet: { balance: number; escrow_balance: number; total_assets: number } }>(page, '/players/me')
 async function join(page: Page, roomId: string, spectator = true) {
   await call(page, endpoint(roomId) + '/join', 'POST', { spectator })
@@ -869,4 +891,128 @@ test('3A.2 机器人轮次、结算暂停及连接授权恢复', async ({ browse
   await expect(dialog).toHaveCount(0)
   await cleanup(owner, id)
   await owner.context().close()
+})
+
+for (const recover of [true, false]) {
+  test('3A.2.1 行动提示在' + (recover ? '同连接重新同步' : '非相邻快照') + '后恢复', async ({ browser }) => {
+    const owner = await guest(browser, 'Action recovery owner')
+    const peer = await guest(browser, 'Action recovery peer')
+    const gates = new Map(await Promise.all([owner, peer].map(async page => [page, await holdRoomSnapshots(page)] as const)))
+    const id = await create(owner, 'practice', { max_seats: 2, action_observation_ms: 2000 })
+    await buy(owner, id, 1)
+    await join(peer, id)
+    await buy(peer, id, 2)
+    await ready(owner, id)
+    await ready(peer, id)
+    await expect.poll(async () => (await room(owner, id)).status).toBe('active')
+    const ownerId = (await call<{ player_id: string }>(owner, '/guest-sessions/me')).player_id
+    const [reader, actor] = (await room(owner, id)).hand!.acting_player_id === ownerId ? [owner, peer] : [peer, owner]
+    const gate = gates.get(reader)!
+    const badge = reader.locator('.table-action-pop:visible')
+    await reader.getByRole('button', { name: /^跟注 / }).click()
+    await expect(badge).toHaveText('跟注 50')
+    const before = gate.latest!.payload.state_version
+    await call(owner, endpoint(id), 'PATCH', { pause_next_hand: true })
+    await expect(reader.getByLabel('牌桌', { exact: true })).toHaveAttribute('data-version', String(before + 1))
+    await expect(badge).toHaveText('跟注 50')
+
+    gate.hold = true
+    await call(owner, endpoint(id), 'PATCH', { pause_next_hand: false })
+    if (recover) {
+      gate.send({ type: 'test.invalid' })
+      await expect(reader.getByText('正在同步', { exact: true })).toBeVisible()
+      await expect(badge).toHaveCount(0)
+    }
+    const raise = actor.getByRole('button', { name: '加注', exact: true })
+    await expect(raise).toBeEnabled()
+    await raise.click()
+    await expect.poll(() => gate.latest?.payload.hand_events.at(-1)).toMatchObject({ type: 'action', action: 'raise' })
+    const recovered = gate.latest!
+    expect(recovered.payload.state_version).toBeGreaterThan(before + 2)
+    expect(recovered.payload.hand?.action_available_in_ms).toBeGreaterThan(0)
+    gate.hold = false
+    gate.send(recovered)
+    await expect(reader.getByText('实时已连接')).toBeVisible()
+    await expect(reader.getByLabel('牌桌', { exact: true })).toHaveAttribute('data-version', String(recovered.payload.state_version))
+    await expect(reader.locator('.seat-action').filter({ hasText: /^加注至 / })).toHaveCount(1)
+    expect(await badge.count()).toBe(0)
+    const nextCall = reader.getByRole('button', { name: /^跟注 / })
+    const nextLabel = await nextCall.innerText()
+    expect(nextLabel).not.toBe('跟注 50')
+    await nextCall.click()
+    await expect(badge).toHaveCount(1)
+    await expect(badge).toHaveText(nextLabel)
+    await resolveHand(owner, id, [owner, peer], [/^弃牌$/, /^下注$/])
+    await cleanup(owner, id)
+    await Promise.all([owner, peer].map(page => page.context().close()))
+  })
+}
+
+test('3A.2.1 断线跨手恢复后按近期记录切换结算并处理到期', async ({ browser }) => {
+  const owner = await guest(browser, 'Settlement recovery owner', true)
+  const peer = await guest(browser, 'Settlement recovery peer', true)
+  const gates = new Map(await Promise.all([owner, peer].map(async page => [page, await holdRoomSnapshots(page)] as const)))
+  const id = await create(owner, 'practice', { max_seats: 2, auto_next_hand: true, settlement_display_ms: 1700 })
+  await buy(owner, id, 1)
+  await join(peer, id)
+  await buy(peer, id, 2)
+  await ready(owner, id)
+  await ready(peer, id)
+  await expect.poll(async () => (await room(owner, id)).status).toBe('active')
+  const ownerId = (await call<{ player_id: string }>(owner, '/guest-sessions/me')).player_id
+  const first = (await room(owner, id)).hand!
+  const [reader, other] = first.acting_player_id === ownerId ? [owner, peer] : [peer, owner]
+  const gate = gates.get(reader)!
+  const dialog = reader.getByRole('dialog', { name: '详细结算' })
+  const result = (hand: string) => dialog.getByText('手牌 ' + hand.slice(-8), { exact: true })
+  const newer = dialog.getByRole('button', { name: '查看新结算', exact: true })
+  await reader.getByRole('button', { name: '弃牌', exact: true }).click()
+  await expect(result(first.hand_id)).toBeVisible()
+  await expect(dialog.getByLabel('我的底牌')).toBeVisible()
+  await other.getByRole('button', { name: '返回牌桌' }).click()
+
+  gate.hold = true
+  await other.getByRole('button', { name: '弃牌', exact: true }).click()
+  await call(owner, endpoint(id), 'PATCH', { pause_next_hand: true })
+  const latest = (await room(owner, id)).recent_hands.at(-1)!
+  expect(latest.hand_id).not.toBe(first.hand_id)
+  gate.hold = false
+  const sockets = () => reader.evaluate(() => (window as unknown as { __testSockets: WebSocket[] }).__testSockets.length)
+  const before = await sockets()
+  await reader.evaluate(() => (window as unknown as { __testSockets: WebSocket[] }).__testSockets.at(-1)?.close())
+  await expect.poll(sockets).toBeGreaterThan(before)
+  await expect(reader.getByText('实时已连接')).toBeVisible()
+  await expect(result(first.hand_id)).toBeVisible()
+  await expect(dialog.getByLabel('我的底牌')).toBeVisible()
+  await newer.click()
+  await expect(result(latest.hand_id)).toBeVisible()
+  await reader.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await reader.getByText('游戏记录', { exact: true }).click()
+  const history = (hand: string) => reader.getByRole('button', { name: '查看手牌 ' + hand.slice(-8) + ' 详情' })
+  await history(latest.hand_id).click()
+  await expect(result(latest.hand_id)).toBeVisible()
+  await expect(dialog.getByLabel('我的底牌')).toBeVisible()
+  await expect(newer).toHaveCount(0)
+
+  const current = gate.latest!
+  const newerRecords = Array.from({ length: 20 }, (_, index) => ({ ...latest, hand_id: 'cached-' + String(index).padStart(8, '0') }))
+  // Deliver the authorized window after twenty newer results evict the selected hand.
+  gate.hold = true
+  gate.send({ ...current, payload: { ...current.payload, state_version: current.payload.state_version + 1, recent_hands: newerRecords } })
+  await expect(result(latest.hand_id)).toBeVisible()
+  await expect(dialog.getByRole('alert')).toHaveText('此手已不在房间的近期结算记录中。')
+  await expect(dialog.getByLabel('我的底牌')).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: '查看最近结算' })).toBeVisible()
+  await expect(newer).toHaveCount(0)
+  await reader.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  // A recovery snapshot that repeats a settled event must not open a closed dialog.
+  gate.send({ type: 'test.invalid' })
+  await expect(reader.getByText('正在同步', { exact: true })).toBeVisible()
+  gate.send({ ...current, payload: { ...current.payload, state_version: current.payload.state_version + 2 } })
+  await expect(reader.getByText('实时已连接')).toBeVisible()
+  await expect(dialog).toHaveCount(0)
+  await cleanup(owner, id)
+  await Promise.all([owner, peer].map(page => page.context().close()))
 })

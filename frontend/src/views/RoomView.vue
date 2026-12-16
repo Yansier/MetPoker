@@ -66,7 +66,6 @@ watch(sound, value => { audio.set(value); unlockAudio() }, { deep: true })
 let audioCursor = new EventCursor()
 let soundedTurn = ''
 const notifyHand = ref('')
-const newSettlement = ref('')
 const settlementMode = ref(settlementPreference())
 watch(settlementMode, mode => saveSettlementPreference(mode))
 const actionEffect = ref<{ hand: string; event: TableAction & { seq: number }; briefUntil: number }>()
@@ -81,10 +80,12 @@ const gameLocked = computed(() => !live.value || busy.value || awaiting.value
   || !!(uncertain.value && !uncertain.value.path.endsWith('/bots')))
 const locked = computed(() => gameLocked.value || filling.value || !!uncertain.value)
 const ownSeat = computed(() => room.value?.seats.find(item => item.player_id === player.value))
-const { selected: checkingHand, detail: settlementDetail, problem: settlementProblem, open: showSettlement, close: closeSettlement } = useSettlementDetails(() => {
+const { selected: checkingHand, detail: settlementDetail, problem: settlementProblem, latest: latestSettlement,
+  expired: settlementExpired, open: showSettlement, close: closeSettlement } = useSettlementDetails(() => {
   if (!live.value || !room.value || !player.value) return null
   const seat = ownSeat.value
-  return { room: room.value.room_id, player: player.value, seat: seat?.status === 'occupied' ? room.value.seat_generation ?? seat.seat_no : null }
+  return { room: room.value.room_id, player: player.value, seat: seat?.status === 'occupied' ? room.value.seat_generation ?? seat.seat_no : null,
+    recentHands: room.value.recent_hands }
 })
 function sameSeat(target: { generation: number; roomId: string; playerId: string }) {
   return room.value?.room_id === target.roomId && player.value === target.playerId
@@ -207,9 +208,11 @@ async function wallet() {
 function roomUpdate(update: Update) {
   const hand = update.room.hand
   const previous = meta.value
+  const fresh = update.animate && previous !== null && update.room.room_id === previous.room.room_id
+    && update.room.state_version === previous.room.state_version + 1
+  if (!fresh || actionEffect.value?.hand !== hand?.hand_id) actionEffect.value = undefined
   let settledNow = false
   if (hand) {
-    const fresh = update.animate && previous !== null && update.room.state_version === previous.room.state_version + 1
     const events = audioCursor.advance(hand.hand_id, update.room.hand_events, fresh)
     audio.events(events)
     if (!update.animate) soundedTurn = hand.hand_id + ':' + hand.turn_id
@@ -221,7 +224,6 @@ function roomUpdate(update: Update) {
     if (events.some(event => event.type === 'settled')) {
       settledNow = true
       notifyHand.value = hand.hand_id
-      newSettlement.value = hand.hand_id
     }
   }
   if (!update.animate || !hand?.end_reason) notifyHand.value = ''
@@ -260,7 +262,6 @@ async function open() {
   const token = ++epoch
   closeSettlement()
   actionEffect.value = undefined
-  newSettlement.value = ''
   channel?.stop()
   channel = null
   connection.value = 'idle'
@@ -302,7 +303,11 @@ async function open() {
     restoreRequests(initial.room_id)
     localStorage.setItem('metpoker.recent-room', initial.room_id)
     channel = new RoomChannel(initial.room_id, player.value, {
-      status: state => { if (token === epoch) connection.value = state },
+      status: state => {
+        if (token !== epoch) return
+        if (state !== 'live') actionEffect.value = undefined
+        connection.value = state
+      },
       update: value => { if (token === epoch) roomUpdate(value) },
       invalidate: () => { if (token === epoch) discardPrivate() },
       error: code => { if (token === epoch) void socketError(code, token) },
@@ -705,7 +710,7 @@ async function copy(kind: 'code' | 'link') {
       <button v-if="message && !joinNeeded" class="btn btn-outline" @click="open">重新读取</button>
     </section>
     <SettlementDialog v-if="checkingHand" :hand-id="checkingHand" :detail="settlementDetail" :problem="settlementProblem"
-      :live="live" :live-state="liveSettlementState" :newer="newSettlement !== checkingHand ? newSettlement : ''"
+      :live="live" :live-state="liveSettlementState" :latest="latestSettlement" :expired="settlementExpired"
       @close="closeSettlement" @latest="showSettlement" />
   </div>
 </template>

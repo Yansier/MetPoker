@@ -186,9 +186,9 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; }
 .seat-action { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .table-action-pop { z-index: 2; position: absolute; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   border: 1px solid currentColor; border-radius: 6px; background: #202c2d; color: #d2dce6; padding: 4px 7px; font-size: .73rem; font-weight: 750; }
-.table-action-local { top: 50%; left: calc(100% + 7px); transform: translateY(-50%); max-width: 154px; }
+.table-action-local { top: 50%; left: calc(100% + 7px); transform: translateY(-50%); width: max-content; }
 .table-action-local.pop-from-right { left: auto; right: calc(100% + 7px); }
-.table-action-center { display: none; position: static; max-width: min(43vw, 245px); gap: 4px; }
+.table-action-center { display: none; position: static; max-width: min(100cqw - 16px, 245px); gap: 4px; }
 .table-action-center.no-local, .dense-table .table-action-center { display: flex; }
 .table-action-name, .table-action-amount { overflow: hidden; text-overflow: ellipsis; }
 .table-action-amount { flex: none; max-width: 100%; }
@@ -199,7 +199,11 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; }
 .table-action-pop.pop-fold { background: #392827; color: #e6ada9; }
 .with-motion .table-action-pop { animation: action-arrive 170ms ease-out both; }
 @keyframes action-arrive { from { opacity: .1; translate: 0 4px; } to { opacity: 1; translate: 0 0; } }
-@container (max-width: 650px) {
+@container (max-width: 940px) {
+  .poker-table:has(.pop-at-side) .table-action-center { display: flex; }
+  .table-action-local.pop-at-side { display: none; }
+}
+@container (max-width: 760px) {
   .table-action-center { display: flex; }
   .table-action-local { display: none; }
 }
@@ -274,6 +278,12 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; }
   .room-heading { align-items: start; flex-direction: column; gap: 8px; }
   .poker-table { height: 364px; --seat-half: 39px; padding: 6px; }
   .table-shell { padding: 7px 4px 21px; }
+  .table-shell[data-hand-id] { padding-top: 49px; }
+  .felt-center { position: static; height: 100%; transform: none; align-content: center; }
+  /* Keep the feedback clear of the compact seats and their wrapped chip markers. */
+  .table-action-center {
+    position: absolute; bottom: calc(100% + 13px); left: 50%; transform: translateX(-50%); width: max-content;
+  }
   .table-rail { inset: 13% 4%; border-width: 8px; }
   .seat-position { top: clamp(60px,var(--seat-y),calc(100% - 35px)); }
   .seat-card { grid-template-columns: 15px minmax(0,1fr); padding: 3px; gap: 1px 3px; }

@@ -84,7 +84,8 @@ function nameOf(id: string) {
               class="seat-timer" :value="remaining" :max="activeHand.duration_ms" aria-label="当前玩家剩余行动时间" />
           </div>
           <div v-if="recentAction?.player_id === entry.occupant.player_id" :key="badgeKey" class="table-action-pop table-action-local"
-            :class="['pop-' + recentAction.action, { 'pop-from-right': entry.x > 51 }]" :title="badgeText">{{ badgeText }}</div>
+            :class="['pop-' + recentAction.action, { 'pop-from-right': entry.x > 51, 'pop-at-side': Math.abs(entry.y - 50) < 15 }]"
+            :title="badgeText">{{ badgeText }}</div>
           <div class="seat-markers">
             <span v-if="entry.live && activeHand?.button_seat === entry.seat" class="dealer" title="庄家">D</span>
             <span v-if="activeHand?.small_blind_player_id === entry.occupant.player_id" class="blind" title="小盲">SB</span>
