@@ -135,12 +135,15 @@ final class Api
             if ($who === null || $who->kind === 'anonymous') {
                 throw new ApplicationError('AUTH_REQUIRED', 401);
             }
-            if ($who->kind === 'guest') {
+            if ($route->scope === 'guest' && $who->kind !== 'guest') {
+                throw new ApplicationError('FORBIDDEN', 403);
+            }
+            if ($who->kind === 'guest' && $route->scope !== 'guest') {
                 throw new ApplicationError('FORBIDDEN', 403);
             }
             if ($route->scope === 'admin') {
                 $this->auth->assertAdmin($who);
-            } else {
+            } elseif ($route->scope !== 'guest') {
                 $this->auth->assertAuthenticated($who, $route->scope === 'account');
             }
         }

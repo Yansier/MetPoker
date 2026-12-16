@@ -298,6 +298,28 @@ final class AuthService
         });
     }
 
+    public function guestProfile(Principal $principal): array
+    {
+        $now = $this->clock->now();
+        $row = $principal->kind === 'guest' && IdentityRows::setting($this->store, 'guests_enabled', true) === true
+            ? $this->store->one(
+                'SELECT p.id AS player_id,p.display_name,min(p.expires_at,s.expires_at) AS expires_at
+                 FROM guest_sessions s JOIN guest_players p ON p.guest_session_id=s.id
+                 WHERE s.id=? AND p.id=? AND s.revoked_at IS NULL AND s.expires_at>? AND p.expires_at>?',
+                [$principal->sessionId, $principal->playerId, $now, $now],
+            ) : null;
+        return $row ?? throw new ApplicationError('AUTH_REQUIRED', 401);
+    }
+
+    public function logoutGuest(Principal $principal): void
+    {
+        $this->store->write(function () use ($principal): void {
+            $this->guestProfile($principal);
+            $this->store->execute('UPDATE guest_sessions SET revoked_at=? WHERE id=?',
+                [$this->clock->now(), $principal->sessionId]);
+        });
+    }
+
     private function guest(#[\SensitiveParameter] ?string $token): ?Principal
     {
         if (!$this->security->isToken($token) || IdentityRows::setting($this->store, 'guests_enabled', true) !== true) {

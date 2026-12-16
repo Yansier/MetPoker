@@ -22,6 +22,8 @@ final readonly class Route
         ['GET', '/auth/sessions', 'sessions', 'player'],
         ['DELETE', '/auth/sessions/' . self::ID, 'revoke_session', 'player'],
         ['POST', '/guest-sessions', 'create_guest', 'preauth', 201, true, ['display_name' => 'display_name']],
+        ['GET', '/guest-sessions/me', 'guest_me', 'guest'],
+        ['DELETE', '/guest-sessions/me', 'guest_logout', 'guest'],
         ['POST', '/registrations', 'register', 'preauth', 201, false, ['username' => 'username', 'display_name' => 'display_name', 'password' => 'password'], ['invitation_code' => 'credential']],
         ['GET', '/players/me', 'player_me', 'player'],
         ['PATCH', '/players/me', 'update_player_me', 'player', 200, false, ['display_name' => 'display_name']],

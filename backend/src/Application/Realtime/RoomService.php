@@ -146,6 +146,27 @@ final class RoomService
         ], $rows);
     }
 
+    public function botDirectory(Principal $actor, string $roomId): array
+    {
+        $room = $this->assertAccess($actor, $roomId);
+        if (!$this->isOwner($actor, $room)) {
+            throw new ApplicationError('FORBIDDEN', 403);
+        }
+        if (in_array($room['status'], ['closed', 'quarantined'], true) || $room['closing_requested']) {
+            throw new ApplicationError('ROOM_STATE_CONFLICT', 409);
+        }
+        $minimum = $room['type'] === 'normal' ? $room['config']['min_buy_in'] : 0;
+        $rows = $this->store->all("SELECT p.id AS player_id,p.display_name,p.avatar,
+            json_extract(b.profile_json,'$.difficulty') AS difficulty,
+            COALESCE(w.balance,0)>=? AND NOT EXISTS (
+                SELECT 1 FROM room_seats s WHERE s.player_id=p.id AND s.status IN ('occupied','pending_leave')
+            ) AS available
+            FROM players p JOIN bot_profiles b ON b.player_id=p.id LEFT JOIN wallets w ON w.player_id=p.id
+            WHERE p.kind='bot' AND p.enabled=1 AND b.enabled=1
+            ORDER BY p.display_name,p.id LIMIT 100", [$minimum]);
+        return array_map(static fn (array $bot): array => [...$bot, 'available' => (bool) $bot['available']], $rows);
+    }
+
     public function authorizeCommand(Principal $actor, string $type, ?string $roomId, array $payload, ?array $prepared = null): void
     {
         self::assertActor($actor);

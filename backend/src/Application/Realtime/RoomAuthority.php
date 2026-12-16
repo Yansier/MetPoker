@@ -175,6 +175,13 @@ final class RoomAuthority
         return ['items' => $items];
     }
 
+    public function botDirectory(Principal $actor, string $roomId): array
+    {
+        $items = $this->rooms->botDirectory($this->identity->refresh($actor), $roomId);
+        $this->identity->recordActivity($actor);
+        return ['items' => $items];
+    }
+
     public function connect(string $connectionId, Principal $actor, string $roomId): array
     {
         $actor = $this->identity->refresh($actor);

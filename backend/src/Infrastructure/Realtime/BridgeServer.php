@@ -124,6 +124,7 @@ final class BridgeServer
         }
         return match (true) {
             $type === 'room.summary' => $this->authority->summary($actor, $id),
+            $type === 'room.bot.directory' => $this->authority->botDirectory($actor, $id),
             $type === 'room.admin.list' => $this->authority->listRooms($actor),
             in_array($type, self::ROOM_COMMANDS, true) => $this->authority->command(
                 $actor, $type, $id, (array) $message['payload'], $message['request_id'],

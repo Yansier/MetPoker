@@ -148,8 +148,14 @@ final class GameService
             $this->ids->newId('hand'), $seats, $button, $config['small_blind'], $config['big_blind'],
             Deck::shuffled($this->shuffleRandom),
         );
+        $blindPlayers = [];
+        foreach ($hand->publicEvents() as $event) {
+            if ($event->type === 'blind_posted') {
+                $blindPlayers[$event->payload['blind'] . '_player_id'] = $event->payload['player_id'];
+            }
+        }
         $candidate = new LiveHand($hand, $profiles, ($config['action_seconds'] ?? 30) * 1_000,
-            ($config['disconnect_seconds'] ?? 120) * 1_000);
+            ($config['disconnect_seconds'] ?? 120) * 1_000, $blindPlayers);
         $time = $this->clock->now();
         $terminal = $hand->phase() === HandPhase::Settled;
         $persistSettlement = $terminal && $room['type'] === 'normal'
@@ -393,6 +399,7 @@ final class GameService
         $remaining = $live->deadlineMs === null ? $live->remainingMs : max(0, $live->deadlineMs - ($this->monotonicMs)());
         $view = [
             'hand_id' => $hand->handId(), 'phase' => $hand->phase()->value, 'button_seat' => $hand->buttonSeat(),
+            ...$live->blindPlayers,
             'board' => $hand->boardCodes(), 'pot' => $pot, 'players' => $players, 'current_bet' => $hand->currentBet(),
             'turn_id' => $hand->turnId(), 'acting_player_id' => $hand->currentPlayerId(), 'timer_generation' => $live->generation,
             'duration_ms' => $live->durationMs, 'remaining_ms' => $remaining,

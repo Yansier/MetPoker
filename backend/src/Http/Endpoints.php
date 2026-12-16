@@ -63,6 +63,7 @@ final class Endpoints
     {
         return match ($route->name) {
             'auth_me' => $this->auth->me($who),
+            'guest_me' => $this->auth->guestProfile($who),
             'sessions' => $this->auth->sessions($who, $query['limit'], $query['offset']),
             'player_me' => $this->ownProfile($who),
             'public_player' => $this->publicProfile(self::resource($route)),
@@ -111,6 +112,7 @@ final class Endpoints
                 'reset_session' => $this->issuedSession($this->auth->exchangeReset($fields['reset_credential']), $request, false),
                 'create_guest' => $this->issuedSession($this->auth->createGuest($fields['display_name']), $request, true),
                 'logout' => $this->logout($who, $request),
+                'guest_logout' => $this->logoutGuest($who, $request),
                 'revoke_session' => $this->revokeSession($who, self::resource($route), $request),
                 default => ['data' => $this->mutation($route, $who, $fields, $requestId, $prepared)],
             };
@@ -166,6 +168,15 @@ final class Endpoints
     {
         $this->auth->revokeSession($who, $id);
         return ['data' => ['ok' => true], 'cookies' => $id === $who->sessionId ? $this->clearSession($request) : []];
+    }
+
+    private function logoutGuest(Principal $who, Request $request): array
+    {
+        $this->auth->logoutGuest($who);
+        return ['data' => ['ok' => true], 'cookies' => [
+            $this->cookie(self::GUEST, '', 0, $request, true),
+            $this->cookie(self::CSRF, '', 0, $request, false),
+        ]];
     }
 
     private function clearSession(Request $request): array

@@ -65,6 +65,8 @@
 
 新连接和重新认证后总是发送 `room.snapshot`，作为唯一同步起点。快照包含 version、房间配置、座位公开状态、当前主体可见状态、公共牌、池、`hand_id/turn_id/acting_player_id/timer_generation`、截止时间及自身合法动作。只有同一已认证连接出现短暂缺口时，服务端才考虑补发连续事件批次。
 
+已开手的公开 `hand` 还包含 `small_blind_player_id` 和 `big_blind_player_id`。值来自该手已提交的盲注事件，可用于显示短盲和稀疏座位上的真实标识。
+
 主要事件：
 
 - `room.snapshot`、`room.member.joined/left`、`room.owner.changed`、`room.config.pending/applied`

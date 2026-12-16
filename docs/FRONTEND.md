@@ -1,0 +1,44 @@
+# MetPoker 前端与本地联调
+
+`frontend` 使用 Vue 3、Vite、TypeScript、Pinia 和 Vue Router。HTTP 封装在 `src/api`，用户身份在 `src/stores`，实时连接和状态投影在 `src/realtime`。表单、牌桌及行动按钮在 `src/views` 和 `src/components`。[界面规范](UI_DESIGN.md)
+
+## 本地开发
+
+用满足 `frontend/package.json` 的 Node 和 npm 安装锁定依赖。PHP 和 Composer 使用后端现有配置。从仓库根目录运行以下命令。
+
+```powershell
+Set-Location backend
+composer install
+Set-Location ../frontend
+npm ci
+npx playwright install chromium
+Set-Location ..
+./scripts/dev-start.ps1
+```
+
+当前 PowerShell 的 Node 或 PHP 未在 PATH 时，用 `-NodeExe` 和 `-PhpExe` 指定已安装的可执行文件。默认回环端口依次为前端 5173、HTTP 8080、WS 8790 和本机 IPC 8791。端口冲突时，可用 `-FrontendPort`、`-HttpPort`、`-WebSocketPort`、`-BridgePort` 选择空闲端口。启动器把实际浏览器 Origin 传给后端，Vite 同源代理转发 `/api` 和 `/ws`。
+
+首次运行会在受 Git 忽略的 `var/frontend-preview` 创建独立开发库、生成密钥、运行迁移，并用既有 CLI 初始化管理员和 12 个机器人。机器人映射只保存在该目录，每组性格两个。管理员使用生成的随机密码，保存为由当前 Windows 用户保护的 DPAPI 文件。需登录普通房时，在本机执行 `./scripts/dev-start.ps1 -ShowAdmin` 读取首管理员凭证。游客可直接从登录页进入练习房。
+
+邀请其他真人玩普通房时，运行 `./scripts/dev-start.ps1 -CreateInvite`，把一次性邀请码交给受邀者。该命令通过现有已鉴权的本机邀请接口生成邀请码。受邀者使用登录页的注册表单创建账号，再通过房间码或邀请链接加入。
+
+用 `./scripts/dev-stop.ps1` 发送关闭请求。启动器仅处理自己持有的子进程，先向权威进程发送 drain。重复启动保留预览数据库，已用房间的恢复和返还适用原有权威规则。[实时运行说明](REALTIME.md)
+
+## 浏览器契约
+
+| 流程 | 实际入口与字段 |
+| --- | --- |
+| P/U 身份 | `GET /auth/me` 返回 `must_change_password`。P 再从 `GET /players/me` 读取昵称和钱包，U 使用 `POST /auth/change-password`。登录、注册和一次性兑换使用预认证 CSRF Cookie。 |
+| 游客 | `POST /guest-sessions`、`GET /guest-sessions/me`、`DELETE /guest-sessions/me`。游客资料只含临时 Player ID、昵称和有效期。 |
+| 房间 | `POST /rooms` 创建后返回 `room_id`。房间查询和加入接受房间码，页面根据返回的 ID 签发 WS 票据。 |
+| 房主机器人 | `GET /rooms/{id}/bots` 返回公开名录。批量填充逐项调用现有添加命令。 |
+| 牌桌 | 实时栈由 `hand.players` 提供。盲注身份来自 `hand.small_blind_player_id`、`hand.big_blind_player_id`。实际跟注使用 `actual_call_amount`，下注目标使用 `target_round_total`。 |
+| 命令结果 | HTTP 或 WS 按原请求 ID 重试。合法排队操作显示私有 `queued_results`，资金追加可用相同请求回执查询终态。 |
+
+完整快照替换先前视图。仅旁观身份稳定且版本连续时使用 `room.events` 补发。版本不连续时主动请求快照。页面切换及会话失效时关闭旧连接并撤销私有牌面操作权限。新连接使用新票据。会话存储仅保存可安全重放的资金或动作请求数据，分享 URL 仅包含房间码。
+
+关闭旁观的房间允许受邀者先以成员身份加入，再直接提交受控座位申请。只有入座授权生效后才读取牌桌或签发票据。
+
+## 验证
+
+从 `frontend` 运行 `npm run typecheck`、`npm test`、`npm run e2e`、`npm run build` 和 `npm audit`。Playwright 启动独立的 SQLite、PHP HTTP、Workerman 和 Vite。未启用 PHP PATH 时给测试进程设置 `METPOKER_PHP`，指向实际 PHP 可执行文件。测试库与预览库独立。完整实测见 [Phase 3A 报告](reviews/PHASE_3A_REPORT.md)。

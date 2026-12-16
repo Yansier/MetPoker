@@ -32,6 +32,7 @@ final readonly class RoomRoute
             ['POST', self::ROOM . '/seats/([0-9]{1,2})/requests', 'room.seat', 200, [], ['amount' => 'chips', 'replace_bot' => 'bool'] + self::VERSION, 'seat_no'],
             ['DELETE', self::ROOM . '/seats/([0-9]{1,2})', 'room.leave', 200, [], self::VERSION, 'seat_no'],
             ['POST', self::ROOM . '/bots', 'room.bot.add', 200, ['player_id' => 'id', 'seat_no' => 'seat'], ['amount' => 'chips'] + self::VERSION],
+            ['GET', self::ROOM . '/bots', 'room.bot.directory', 200],
             ['DELETE', self::ROOM . '/bots/([^/]+)', 'room.bot.remove', 200, [], self::VERSION, 'player_id'],
             ['POST', self::ROOM . '/buy-ins', 'room.buy_in', 200, ['amount' => 'chips'],
                 ['seat_no' => 'seat', 'kind' => 'tag', 'expected_room_version' => 'version'] + self::VERSION],

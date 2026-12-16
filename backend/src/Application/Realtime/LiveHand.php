@@ -26,6 +26,7 @@ final class LiveHand
         public readonly array $botProfiles,
         public readonly int $humanActionMs,
         public readonly int $disconnectGraceMs,
+        public readonly array $blindPlayers,
     ) {
     }
 

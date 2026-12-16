@@ -33,6 +33,8 @@ Phase 2A 要求修改请求使用 `X-CSRF-Token`、精确匹配允许的 Origin�
 | `GET /auth/sessions` | P/Self | 自己的活跃完整会话安全元数据 |
 | `DELETE /auth/sessions/{id}` | P/Self | 撤销指定自己的会话 |
 | `POST /guest-sessions` | 预认证且开关启用，当前无 P 或 U | `display_name`，创建短时游客会话与临时 Guest Player。已有有效 P 返回 `409 ACTIVE_PLAYER_SESSION`，保留原会话与 CSRF Cookie |
+| `GET /guest-sessions/me` | G/Self | 仅返回当前临时 `player_id`、`display_name`、`expires_at`。 |
+| `DELETE /guest-sessions/me` | G/Self | 验证游客 CSRF，撤销当前游客会话并清除对应 Cookie。 |
 | `POST /registrations` | 预认证及注册开关/有效邀请 | `username`、`display_name`、`password`、可选 `invitation_code`。邀请 7 天/一次，消费与 Account、Human Player 和初始钱包同事务 |
 
 登录失败统一 `AUTH_INVALID_CREDENTIALS`。重置或禁用递增授权代际并撤销旧 HTTP 会话。重复重置撤销旧凭证和旧 U 授权。凭证兑换和成功改密分别只能提交一次。U 仅可查自身认证状态、改密和登出。WS 断连与当前手安全收尾由 Phase 2B 接入。
@@ -58,6 +60,7 @@ P 的成功房间查询、合法命令、已授权重放、游戏动作和主动
 | `POST /rooms/{id}/seats/{seat}/requests` | 具备入座资格的房间成员 P/G | 有访问权限的旁观者可申请入座。G 仅限练习房。手牌中排队 |
 | `DELETE /rooms/{id}/seats/{seat}` | Self 或 O 管理他人 | 请求离桌/踢出；公平相关操作延迟到手末 |
 | `POST /rooms/{id}/bots` | O | 添加启用机器人，手牌边界生效 |
+| `GET /rooms/{id}/bots` | O | 返回启用机器人的 `player_id`、`display_name`、`avatar`、`difficulty`、`available`。可用性会随有效占座和普通房最低买入而变动，添加仍以权威命令的结果为准。 |
 | `DELETE /rooms/{id}/bots/{player_id}` | O | 移除机器人，手牌边界生效 |
 | `POST /rooms/{id}/buy-ins` | P/Self 或 G/Self | P 普通房永久买入；P/G 练习房仅补临时筹码，永不触达钱包 |
 | `POST /rooms/{id}/pause` | 当前唯一在座真人 P/G | 即时冻结当前手；旁观/未入座 owner 无权，房主暂停下一手使用配置命令 |

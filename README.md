@@ -4,11 +4,11 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ## 当前状态
 
-Phase 2A 和 Phase 2A.1 已通过 Met 最终复审。Phase 2B 已交付实时房间、WebSocket、计时、断线及故障恢复。Phase 2B.1 实时编排修复已交付，等待 Met 最终复审。[实时运行说明](docs/REALTIME.md)
+Phase 2B 和 Phase 2B.1 已获 Met 批准进入 Phase 3A。Phase 3A 已交付可玩前端，等待 Met 远程复审及项目所有者游戏体验验收。[前端与本地预览](docs/FRONTEND.md)
 
 ## 技术栈
 
-- 前端：Vue 3、Vite、Pinia、Vitest
+- 前端：Vue 3、Vite、TypeScript、Pinia、Vue Router、Vitest、Playwright
 - 后端：PHP 8.2+、Composer、PHPUnit
 - 实时服务：Workerman、WebSocket
 - 数据存储：SQLite、PDO
@@ -58,6 +58,7 @@ docs/                    产品、架构、协议、安全与验收契约
 - [实时运行说明](docs/REALTIME.md)
 - [Phase 2B 实现与验收](docs/reviews/PHASE_2B_REPORT.md)
 - [Phase 2B.1 实时编排审查修复](docs/reviews/PHASE_2B_1_REPORT.md)
+- [Phase 3A 可玩前端与验收](docs/reviews/PHASE_3A_REPORT.md)
 
 ## 开发原则
 
