@@ -4,7 +4,7 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ## 当前状态
 
-Phase 3A.1 已交付，等待 Met 远程复审及项目所有者实际体验验收。[前端与本地预览](docs/FRONTEND.md) · [阶段报告](docs/reviews/PHASE_3A_1_REPORT.md)
+Phase 3A.2 已交付，等待 Met 远程架构与代码审查及项目所有者实际游戏体验验收。[前端与本地预览](docs/FRONTEND.md) · [阶段报告](docs/reviews/PHASE_3A_2_REPORT.md)
 
 ## 技术栈
 

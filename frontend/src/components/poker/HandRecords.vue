@@ -5,6 +5,7 @@ import { eventText, signedChips } from '../../utils/handRecords'
 import PokerCard from './PokerCard.vue'
 
 const props = defineProps<{ room: Room }>()
+const emit = defineEmits<{ detail: [hand: string] }>()
 const name = (id: string) => props.room.hand_names[id] ?? '已离座玩家'
 </script>
 
@@ -29,9 +30,10 @@ const name = (id: string) => props.room.hand_names[id] ?? '已离座玩家'
     <p v-if="!room.recent_hands.length" class="fine muted">暂无已结算手牌。</p>
     <ul v-else class="record-list">
       <li v-for="item in room.recent_hands.slice().reverse()" :key="item.hand_id" :title="item.hand_id">
-        <strong>{{ item.hand_id.slice(-8) }}</strong> · 已结算
+        <strong>{{ item.hand_id.slice(-8) }}</strong> · {{ item.reason === 'uncontested' ? '其他玩家弃牌' : '摊牌结算' }}
         <span v-if="item.personal" class="record-result">净盈亏 {{ signedChips(item.personal.net_game_profit) }} · 获奖 {{ chips(item.personal.pot_awarded) }}</span>
-        <span v-else class="record-result">{{ item.awards.map(award => award.name + ' 获奖 ' + chips(award.amount)).join('、') }}</span>
+        <span class="record-result">{{ item.awards.map(award => award.name + ' 获奖 ' + chips(award.amount)).join('、') }}</span>
+        <button class="btn btn-quiet compact" :aria-label="'查看手牌 ' + item.hand_id.slice(-8) + ' 详情'" @click="emit('detail', item.hand_id)">查看详情</button>
       </li>
     </ul>
   </details>

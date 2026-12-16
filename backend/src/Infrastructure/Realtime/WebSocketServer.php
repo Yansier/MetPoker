@@ -28,6 +28,7 @@ final class WebSocketServer
     private array $peers = [];
     private int $peakPeers = 0;
     private int $peakSendBuffer = 0;
+    private int $peakFrameBytes = 0;
     private int $heartbeatTimeouts = 0;
 
     public function __construct(
@@ -86,11 +87,12 @@ final class WebSocketServer
         }
     }
 
-    /** @return array{peers:int,peak_peers:int,peak_send_buffer_bytes:int,heartbeat_timeouts:int} */
+    /** @return array{peers:int,peak_peers:int,peak_send_buffer_bytes:int,peak_frame_bytes:int,heartbeat_timeouts:int} */
     public function metrics(): array
     {
         return ['peers' => count($this->peers), 'peak_peers' => $this->peakPeers,
-            'peak_send_buffer_bytes' => $this->peakSendBuffer, 'heartbeat_timeouts' => $this->heartbeatTimeouts];
+            'peak_send_buffer_bytes' => $this->peakSendBuffer, 'peak_frame_bytes' => $this->peakFrameBytes,
+            'heartbeat_timeouts' => $this->heartbeatTimeouts];
     }
 
     private function accept(TcpConnection $socket): void
@@ -310,6 +312,7 @@ final class WebSocketServer
             $peer->socket->destroy();
         } elseif ($this->observeMetrics) {
             $this->peakSendBuffer = max($this->peakSendBuffer, $peer->socket->getSendBufferQueueSize());
+            $this->peakFrameBytes = max($this->peakFrameBytes, strlen($frame));
         }
     }
 

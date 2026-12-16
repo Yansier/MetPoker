@@ -55,6 +55,7 @@ P 的成功房间查询、合法命令、已授权重放、游戏动作和主动
 |---|---|---|
 | `POST /rooms` | P；练习房可 G | G 只能创建练习房并成为 guest owner；普通房 owner 必须为 P |
 | `GET /rooms/{id}` | P/G 且有邀请/密码权限 | 返回不含私牌及个人历史净额的房间概要。在座申请人还收到自己的 `seat_generation`。 |
+| `GET /rooms/{id}/hands/{hand_id}/presentation` | 有该房间当前访问权限的 P/G | 读取该房间最近 20 手之一的有效结算。结算详情只读，采用 `Cache-Control: no-store`。 |
 | `PATCH /rooms/{id}` | O | 更新配置；响应标注 `effective_immediately` 或 `effective_next_hand` |
 | `POST /rooms/{id}/join` | P/G | 加入成员/旁观；普通房拒绝 G |
 | `POST /rooms/{id}/seats/{seat}/requests` | 具备入座资格的房间成员 P/G | 有入座权限的成员可申请。G 仅限练习房。手牌中排队。 |
@@ -77,6 +78,10 @@ P 的成功房间查询、合法命令、已授权重放、游戏动作和主动
 服务端在写事务内核对 `expected_seat_generation` 与当前主体有效原席位。不匹配返回 409 `SEAT_ADMISSION_CHANGED`，资金与座位不变。关闭旁观的申请人可使用原 `request_id` 查询自己的 `queued`、`applied` 或 `rejected` 回执。无此回执、主体不同或已到期时返回 404。目标座位已被占用、关房或恢复清理拒绝时返回 `ROOM_STATE_CONFLICT`。查询不会提交新资金操作。
 
 房间可设置整数毫秒 `action_observation_ms`（0–2000，默认 1000）和 `settlement_display_ms`（0–8000，默认 4000）。当前手沿用开手节奏，手中变更在安全边界生效。暂停操作覆盖当前行动和尚有剩余时间的结算展示。
+
+近期结算详情返回 `room_id`、`hand_id`、`status`、`reason`、实际 `board`、`total_pot`、`winners` 及 `pots`。赢家含姓名、总获奖和实际公开底牌 `revealed_cards`。每池包含 `pot_no`、`amount` 和分配列表 `payouts`，实际金额已包含奇数筹码。`hand_rank` 提供引擎的 `category`、`royal_flush`、有序 `tiebreak` 和 `best_five`；未亮牌或已知牌不足时为 `null`。
+
+只有当前有效在座且参加过该手的认证真人或游客收到 `personal`，含本人底牌、弃牌标识、牌型口径 `rank_basis`、毛投入、未跟注退还、净投入、派奖与净盈亏。接口从当前会话推导主体，MUST NOT 接受目标玩家参数。已批准旁观只返回公开详情，管理员同样遵循席位及参与条件。缓存过期、未结算和其他房间的手牌返回 404；无当前房间访问权返回授权错误。此缓存只涵盖活动权威进程内的有效结算，正式历史继续使用既有接口。
 
 ## 5. 玩家、钱包和历史
 

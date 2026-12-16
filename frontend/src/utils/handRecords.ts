@@ -30,7 +30,7 @@ export function eventText(event: TableEvent, name: (id: string) => string): stri
     case 'blind': return `${name(event.player_id)} ${event.blind === 'small_blind' ? '小盲' : '大盲'} ${chips(event.amount)}`
     case 'action': return `${name(event.player_id)} ${actionLabel(event)}`
       + (event.action === 'raise' || event.action === 'bet' ? `（投入 ${chips(event.committed)}）` : '')
-      + (event.action === 'all_in' ? `（累计至 ${chips(event.round_total)}）` : '')
+      + (event.action === 'all_in' ? `（${allInLabel(event)}累计至 ${chips(event.round_total)}）` : '')
     case 'board': return phaseLabels[event.phase.toLowerCase()] ?? event.phase
     case 'return': return `${name(event.player_id)} 未跟注退还 ${chips(event.amount)}`
     case 'reveal': return '公开摊牌'
@@ -38,6 +38,21 @@ export function eventText(event: TableEvent, name: (id: string) => string): stri
       + Object.entries(event.awards).map(([id, amount]) => `${name(id)} 获奖 ${chips(amount)}`).join('、')
     case 'settled': return '本手结算'
   }
+}
+
+function allInLabel(event: TableAction) {
+  if (event.all_in_category?.endsWith('_call')) return '跟注 · '
+  if (event.all_in_category?.endsWith('_raise')) return '加注 · '
+  return event.all_in_category?.endsWith('_opening_bet') ? '下注 · ' : ''
+}
+
+export function tableActionLabel(event: TableAction) {
+  if (event.action !== 'all_in') return actionLabel(event)
+  const category = event.all_in_category
+  if (category?.endsWith('_call')) return '全押跟注 ' + chips(event.committed)
+  if (category?.endsWith('_raise')) return '全押加注至 ' + chips(event.round_total)
+  if (category?.endsWith('_opening_bet')) return '全押下注 ' + chips(event.round_total)
+  return actionLabel(event)
 }
 
 export const signedChips = (amount: number) => (amount > 0 ? '+' : amount < 0 ? '−' : '') + chips(Math.abs(amount))

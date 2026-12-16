@@ -254,6 +254,7 @@ final class RealtimeGameTest extends TestCase
         $connected = array_column($players, 'player_id');
         $this->room('records', 'normal', $players);
         $ids = [];
+        $old = null;
         for ($i = 0; $i < 22; ++$i) {
             $id = $this->commit($this->game->prepareStart('records', $connected))['hand_id'];
             $actor = $this->game->turnTask('records')['acting_player_id'] === $connected[0] ? 0 : 1;
@@ -263,6 +264,9 @@ final class RealtimeGameTest extends TestCase
             self::assertSame(['net_game_profit' => $this->rooms->seats('records')[$actor]['stack'] - $opening, 'pot_awarded' => 0],
                 $personal[array_key_last($personal)]['personal']);
             $ids[] = $id;
+            if ($i === 2) {
+                $old = $this->game->settlementPresentation('records', $id, $connected[0]);
+            }
             $this->time += 4_000;
         }
         $public = $this->game->records('records', null);
@@ -270,6 +274,10 @@ final class RealtimeGameTest extends TestCase
         self::assertSame([], array_column($public['recent_hands'], 'personal'));
         self::assertStringNotContainsString('hole_cards', json_encode($public, JSON_THROW_ON_ERROR));
         self::assertNotContains('reveal', array_column($public['hand_events'], 'type'));
+        self::assertSame($old, $this->game->settlementPresentation('records', $ids[2], $connected[0]));
+        $this->expectException(ApplicationError::class);
+        $this->expectExceptionMessage('RESOURCE_NOT_FOUND');
+        $this->game->settlementPresentation('records', $ids[1], $connected[0]);
     }
 
     public function testSingleHumanPauseKeepsBothCausesAndResumesWithoutOldTask(): void

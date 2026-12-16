@@ -85,6 +85,8 @@ Phase 2B 用 `room.events` 返回连续的公开版本批次，单房最多保�
 
 快照和旁观增量信封顶层可携带当前 `hand_events`、`hand_names` 与 `recent_hands`。每手事件按 `hand_id` 和递增 `seq` 去重。记录来自已提交事件白名单，事件类型为 `hand_started`、`blind`、`action`、`board`、`return`、`reveal`、`award`、`settled`。`action` 带 `phase`、`player_id`、`action`、本次 `committed`、本轮 `round_total` 和来源 `player`、`bot`、`timeout` 或 `safety`。`reveal` 只有实际公开的牌。当前手最多保留 96 条，最近结算最多 20 手。增量只携带一份当前记录窗口，出现快照替代时客户端从收到的序号重新同步。
 
+`all_in` 行动附带引擎确认的 `all_in_category`。跟注性全押展示实际 `committed`，下注或加注性全押按 `round_total` 标明目标。短提示和默认结算弹窗仅响应连续实时版本中新出现的事件。初始、重连或补发快照只恢复记录。最近手牌在 WS 上保留摘要，详细结算使用按手牌读取的授权 HTTP 接口。
+
 在座 WS 仅在本人确实参与对应手牌时收到该手 `recent_hands[].personal`，其中 `net_game_profit = final_stack - opening_stack`，`pot_awarded` 为底池奖励。旁观和公共批次只携带公开获奖摘要。在座快照可携带接收者自己的 `seat_generation`，公共批次无此字段。
 
 ## 5. 身份投影

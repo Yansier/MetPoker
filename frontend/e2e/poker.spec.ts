@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 import type { Browser, Page } from '@playwright/test'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import type { Room } from '../src/types'
+import type { Room, SettlementDetail } from '../src/types'
 import { statePath } from './teardown'
 
 const state = () => JSON.parse(readFileSync(statePath(), 'utf8')) as { origin: string; username: string; password: string }
@@ -11,12 +11,13 @@ type User = { username: string; password: string; name?: string; account?: strin
 type Command = Record<string, unknown>
 const faults = new WeakMap<Page, string[]>()
 
-async function pageFor(browser: Browser, user?: User) {
+async function pageFor(browser: Browser, user?: User, defaultSettlement = false) {
   const context = await browser.newContext({ baseURL: state().origin, viewport: { width: 1440, height: 900 } })
   const page = await context.newPage()
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   faults.set(page, errors)
+  if (!defaultSettlement) await page.addInitScript(() => localStorage.setItem('metpoker.settlement-mode', 'simple'))
   await page.addInitScript(() => {
     const connections: WebSocket[] = []
     Object.defineProperty(window, '__testSockets', { value: connections })
@@ -90,11 +91,11 @@ async function buy(page: Page, id: string, seat: number, amount = 5000) {
 async function ready(page: Page, id: string) {
   await call(page, endpoint(id) + '/ready', 'POST', { ready: true })
 }
-async function addBot(page: Page, id: string, seat: number) {
+async function addBot(page: Page, id: string, seat: number, amount = 5000) {
   const directory = await call<{ items: { player_id: string; available: boolean }[] }>(page, endpoint(id) + '/bots')
   const selection = directory.items.find(bot => bot.available)
   expect(selection).toBeTruthy()
-  await call(page, endpoint(id) + '/bots', 'POST', { seat_no: seat, player_id: selection!.player_id, amount: 5000 })
+  await call(page, endpoint(id) + '/bots', 'POST', { seat_no: seat, player_id: selection!.player_id, amount })
 }
 async function openPlay(page: Page, id: string) {
   await call(page, endpoint(id), 'PATCH', { pause_next_hand: false })
@@ -126,8 +127,8 @@ async function resolveHand(owner: Page, id: string, actors: Page[], names = [/^�
   }
   throw new Error('The authoritative hand did not settle.')
 }
-async function guest(browser: Browser, name: string) {
-  const page = await pageFor(browser)
+async function guest(browser: Browser, name: string, defaultSettlement = false) {
+  const page = await pageFor(browser, undefined, defaultSettlement)
   await page.getByRole('button', { name: '游客', exact: true }).click()
   await page.getByLabel('昵称').fill(name)
   const enter = page.getByRole('button', { name: '以游客进入' })
@@ -321,6 +322,27 @@ test('真实三人全押在浏览器显示主池、边池和最终栈', async ({
   expect(result.players.reduce((sum, player) => sum + player.stack, 0)).toBe(12000)
   await expect(owner.getByText('主池 · 6,000')).toBeVisible()
   await expect(owner.getByText('边池 1 · 4,000')).toBeVisible()
+  await owner.getByText('游戏记录', { exact: true }).click()
+  await owner.getByRole('button', { name: /查看手牌 .* 详情/ }).click()
+  const detail = owner.getByRole('dialog', { name: '详细结算' })
+  await expect(detail.getByLabel('底池与个人筹码')).toContainText('边池 1 · 4,000')
+  await expect(detail.getByLabel('本手公共牌').locator('.card-face')).toHaveCount(5)
+  await expect(detail.getByLabel('赢家公开底牌').first().locator('.card-face')).toHaveCount(2)
+  await expect(detail.getByLabel('最佳五张牌').first().locator('.card-face')).toHaveCount(5)
+  for (const [width, height] of [[1440,900],[1280,720],[1024,768],[390,844],[360,800]]) {
+    await owner.setViewportSize({ width, height })
+    const bounds = await detail.boundingBox()
+    expect(bounds).not.toBeNull()
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width)
+    expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(height)
+    for (const name of ['关闭结算', '返回牌桌']) {
+      const button = await detail.getByRole('button', { name }).boundingBox()
+      expect(button!.y).toBeGreaterThanOrEqual(0)
+      expect(button!.y + button!.height).toBeLessThanOrEqual(height)
+    }
+  }
+  await owner.keyboard.press('Escape')
+  await expect(detail).toHaveCount(0)
   await cleanup(owner, id)
   await Promise.all([admin, ...pages].map(page => page.context().close()))
 })
@@ -358,15 +380,16 @@ test('旁观者同步设置和房主转移，U 完成强制改密后进入大厅
 })
 
 test('2–9 人桌按真实座位显示，6 与 9 人满桌适配五种视口', async ({ browser }, testInfo) => {
-  const owner = await guest(browser, 'Layout Visitor')
-  const id = await create(owner, 'practice', { max_seats: 2 })
+  const owner = await guest(browser, '宽窄屏长昵称玩家与百万筹码桌布局验收')
+  const id = await create(owner, 'practice', { max_seats: 2, action_observation_ms: 2000, big_blind: 10_000_000 })
   for (let count = 2; count <= 9; ++count) {
     if (count !== 2) await call(owner, endpoint(id), 'PATCH', { max_seats: count })
     await expect(owner.locator('[data-seat-number]')).toHaveCount(count)
     if (count !== 6 && count !== 9) continue
-    if (count === 6) await buy(owner, id, 1)
-    for (let seat = count === 6 ? 2 : 7; seat <= count; ++seat) await addBot(owner, id, seat)
+    if (count === 6) await buy(owner, id, 1, 500_000_000)
+    for (let seat = count === 6 ? 2 : 7; seat <= count; ++seat) await addBot(owner, id, seat, 500_000_000)
     await expect(owner.locator('.seat-card')).toHaveCount(count)
+    await expect(owner.locator('.seat-stack').first()).toHaveText('500,000,000')
     for (const [width, height] of [[1440,900],[1280,720],[1024,768],[390,844],[360,800]]) {
       await owner.setViewportSize({ width, height })
       const layout = await owner.locator('.seat-card').evaluateAll(cards => ({
@@ -385,8 +408,14 @@ test('2–9 人桌按真实座位显示，6 与 9 人满桌适配五种视口', 
   }
   await ready(owner, id)
   await expect.poll(async () => (await room(owner, id)).hand?.players?.length).toBe(9)
-  for (const width of [1440, 390, 360]) {
-    await owner.setViewportSize({ width, height: width > 500 ? 900 : 844 })
+  const own = (await call<{ player_id: string }>(owner, '/guest-sessions/me')).player_id
+  if ((await room(owner, id)).hand?.acting_player_id === own) {
+    await owner.getByRole('button', { name: /^跟注 / }).click()
+  }
+  await expect(owner.locator('.table-action-pop:visible')).toHaveCount(1)
+  await call(owner, endpoint(id) + '/pause', 'POST')
+  for (const [width, height] of [[1440,900],[1280,720],[1024,768],[390,844],[360,800]]) {
+    await owner.setViewportSize({ width, height })
     await expect(owner.locator('.seat-holding .card-face')).toHaveCount(2)
     const clipped = await owner.locator('.table-shell').evaluate(table => {
       const bounds = table.getBoundingClientRect()
@@ -396,7 +425,21 @@ test('2–9 人桌按真实座位显示，6 与 9 人满桌适配五种视口', 
       })
     })
     expect(clipped, 'active cards at ' + width).toBe(false)
+    const badge = owner.locator('.table-action-center:visible')
+    await expect(badge).toHaveCount(1)
+    const placement = await badge.evaluate(node => {
+      const box = node.getBoundingClientRect()
+      const table = node.closest('.table-shell')!.getBoundingClientRect()
+      const overlap = [...document.querySelectorAll('.poker-card,.seat-card,.action-buttons button')].some(card => {
+        const bounds = card.getBoundingClientRect()
+        return Math.min(box.right, bounds.right) - Math.max(box.left, bounds.left) > 2
+          && Math.min(box.bottom, bounds.bottom) - Math.max(box.top, bounds.top) > 2
+      })
+      return { inside: box.left >= table.left && box.right <= table.right && box.bottom <= table.bottom, overlap }
+    })
+    expect(placement, 'active action feedback at ' + width).toEqual({ inside: true, overlap: false })
   }
+  await call(owner, endpoint(id) + '/resume', 'POST')
   await owner.getByRole('button', { name: '离开房间' }).click()
   await expect(owner.getByRole('heading', { name: '游戏大厅' })).toBeVisible()
   expect(faults.get(owner)).toEqual([])
@@ -706,4 +749,124 @@ test('3A.1 观察窗口、公开行动、净额与音效失败后的重连', asy
   expect(faults.get(owner)).toEqual([])
   await cleanup(owner, id)
   await Promise.all([owner, peer].map(page => page.context().close()))
+})
+
+test('3A.2 默认结算独立于下一手行动、观察期和真实超时', async ({ browser }) => {
+  const owner = await pageFor(browser, state(), true)
+  const peer = await guest(browser, 'Settlement peer', true)
+  const sent = new Map<Page, Command[]>()
+  for (const page of [owner, peer]) {
+    const commands: Command[] = []
+    sent.set(page, commands)
+    page.on('websocket', socket => socket.on('framesent', data => {
+      const frame = JSON.parse(String(data.payload))
+      if (/^game\.action$|^room\.(pause|resume)\.request$/.test(frame.type)) commands.push(frame)
+    }))
+  }
+  const id = await create(owner, 'practice', { max_seats: 2, auto_next_hand: true, settlement_display_ms: 1800, action_seconds: 9 })
+  await join(peer, id)
+  const ownerId = (await call<{ player_id: string }>(owner, '/players/me')).player_id
+  await buy(owner, id, 1)
+  await buy(peer, id, 2)
+  await ready(owner, id)
+  await ready(peer, id)
+  await expect.poll(async () => (await room(owner, id)).status).toBe('active')
+  const first = (await room(owner, id)).hand!
+  const [reader, other] = first.acting_player_id === ownerId ? [owner, peer] : [peer, owner]
+  const firstId = first.hand_id
+  await expect(reader.getByLabel('手牌结算展示方式')).toHaveValue('detailed')
+  await expect(reader.locator('.acting-seat')).toHaveCount(1)
+  await expect(reader.getByRole('progressbar', { name: '当前玩家剩余行动时间' })).toBeVisible()
+  await reader.getByRole('button', { name: '弃牌', exact: true }).click()
+  const dialog = reader.getByRole('dialog', { name: '详细结算' })
+  await expect(dialog.getByText('未公开底牌')).toBeVisible()
+  await expect(dialog.getByLabel('我的底牌').locator('.card-face')).toHaveCount(2)
+  await expect(dialog.getByText('已知牌暂无法形成完整牌型。')).toBeVisible()
+  const firstPath = endpoint(id) + '/hands/' + firstId + '/presentation'
+  const original = await call<SettlementDetail>(reader, firstPath)
+  await other.getByRole('button', { name: '返回牌桌' }).click()
+  await expect.poll(async () => (await room(owner, id)).hand?.hand_id).not.toBe(firstId)
+  const second = (await room(owner, id)).hand!
+  await other.getByRole('button', { name: /^跟注 / }).click()
+  await expect(dialog.getByLabel('当前牌桌状态')).toContainText('观察上一行动')
+  await expect(dialog.getByLabel('当前牌桌状态')).not.toContainText('秒')
+  await expect(reader.locator('.acting-seat')).toHaveCount(0)
+  const pop = reader.locator('.table-action-pop:visible')
+  await expect(pop).toHaveCount(1)
+  await expect(pop).toContainText('跟注 50')
+  expect(await pop.evaluate(node => getComputedStyle(node).pointerEvents)).toBe('none')
+  await expect(dialog.getByLabel('当前牌桌状态')).toContainText(/轮到你行动，剩余 [1-9] 秒/)
+  const turn = (await room(owner, id)).hand!
+  const commandCount = sent.get(reader)!.length
+  await reader.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  expect(sent.get(reader)!.length).toBe(commandCount)
+  const unchanged = (await room(owner, id)).hand!
+  expect([unchanged.turn_id, unchanged.deadline]).toEqual([turn.turn_id, turn.deadline])
+  expect(await call(reader, firstPath)).toEqual(original)
+
+  await reader.getByRole('button', { name: '加注', exact: true }).click()
+  await other.getByRole('button', { name: '弃牌', exact: true }).click()
+  await expect(dialog.getByText('手牌 ' + second.hand_id.slice(-8), { exact: true })).toBeVisible()
+  await other.getByRole('button', { name: '返回牌桌' }).click()
+  await expect.poll(async () => (await room(owner, id)).hand?.hand_id).not.toBe(second.hand_id)
+  const third = (await room(owner, id)).hand!
+  await call(owner, endpoint(id), 'PATCH', { pause_next_hand: true })
+  await expect(dialog.getByLabel('当前牌桌状态')).toContainText('轮到你行动')
+  const sentAtTimeout = sent.get(reader)!.length
+  await expect.poll(async () => (await room(owner, id)).hand_events.some(event => event.type === 'action'
+    && event.source === 'timeout' && event.action === 'fold'), { timeout: 14_000 }).toBe(true)
+  expect(sent.get(reader)!.length).toBe(sentAtTimeout)
+  await expect(dialog.getByText('手牌 ' + second.hand_id.slice(-8), { exact: true })).toBeVisible()
+  await dialog.getByRole('button', { name: '查看新结算' }).click()
+  await expect(dialog.getByText('手牌 ' + third.hand_id.slice(-8), { exact: true })).toBeVisible()
+  await reader.keyboard.press('Escape')
+  await reader.getByLabel('手牌结算展示方式').selectOption('simple')
+  await reader.reload()
+  await expect(reader.getByText('实时已连接')).toBeVisible()
+  await expect(dialog).toHaveCount(0)
+  await expect(reader.getByLabel('手牌结算展示方式')).toHaveValue('simple')
+  await reader.getByText('游戏记录', { exact: true }).click()
+  await reader.getByRole('button', { name: `查看手牌 ${firstId.slice(-8)} 详情` }).click()
+  await expect(dialog.getByLabel('我的底牌').locator('.card-face')).toHaveCount(2)
+  await dialog.getByRole('button', { name: '关闭结算' }).click()
+  await expect(reader.getByRole('button', { name: `查看手牌 ${firstId.slice(-8)} 详情` })).toBeFocused()
+  await cleanup(owner, id)
+  await Promise.all([owner, peer].map(page => page.context().close()))
+})
+
+test('3A.2 机器人轮次、结算暂停及连接授权恢复', async ({ browser }) => {
+  const owner = await guest(browser, '长昵称玩家用于检查窄屏溢出和行动时间呈现', true)
+  await owner.setViewportSize({ width: 360, height: 800 })
+  await owner.emulateMedia({ reducedMotion: 'reduce' })
+  const id = await create(owner, 'practice', { max_seats: 9, settlement_display_ms: 8000, action_observation_ms: 0 })
+  await buy(owner, id, 1)
+  await addBot(owner, id, 2)
+  const ownerId = (await call<{ player_id: string }>(owner, '/guest-sessions/me')).player_id
+  const bot = (await room(owner, id)).seats.find(seat => seat.kind === 'bot')!
+  await ready(owner, id)
+  await expect.poll(async () => (await room(owner, id)).status).toBe('active')
+  const active = (await room(owner, id)).hand!
+  if (active.acting_player_id === ownerId) await owner.getByRole('button', { name: /^跟注 / }).click()
+  await expect(owner.locator(`.seat-card[data-player="${bot.player_id}"]`)).toHaveClass(/acting-seat/)
+  await expect(owner.locator('.acting-seat')).toHaveCount(1)
+  const badge = owner.locator('.table-action-pop:visible')
+  await expect(badge).toHaveCount(1)
+  expect(await badge.evaluate(node => getComputedStyle(node).animationName)).toBe('none')
+  const hand = await resolveHand(owner, id, [owner], [/^弃牌$/, /^过牌$/])
+  const dialog = owner.getByRole('dialog', { name: '详细结算' })
+  await expect(dialog.getByText('手牌 ' + hand.hand_id.slice(-8), { exact: true })).toBeVisible()
+  await call(owner, endpoint(id) + '/pause', 'POST')
+  await expect(dialog.getByLabel('当前牌桌状态')).toHaveText('牌桌已暂停')
+  const countSockets = () => owner.evaluate(() => (window as unknown as { __testSockets: WebSocket[] }).__testSockets.length)
+  const before = await countSockets()
+  await owner.evaluate(() => (window as unknown as { __testSockets: WebSocket[] }).__testSockets.at(-1)?.close())
+  await expect.poll(countSockets).toBeGreaterThan(before)
+  await expect(dialog.getByLabel('我的底牌').locator('.card-face')).toHaveCount(2)
+  await call(owner, endpoint(id) + '/resume', 'POST')
+  await expect(dialog.getByLabel('当前牌桌状态')).toHaveText('正在结算展示')
+  await owner.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await cleanup(owner, id)
+  await owner.context().close()
 })

@@ -169,6 +169,17 @@ final class RoomAuthority
         return $summary;
     }
 
+    public function settlementPresentation(Principal $actor, string $roomId, string $handId): array
+    {
+        $actor = $this->identity->refresh($actor);
+        $room = $this->rooms->assertAccess($actor, $roomId);
+        $id = $room['id'];
+        $viewer = $this->isSeated($id, $actor->playerId, includePending: false) ? $actor->playerId : null;
+        $detail = $this->game->settlementPresentation($id, $handId, $viewer);
+        $this->identity->recordActivity($actor);
+        return ['room_id' => $id, ...$detail];
+    }
+
     public function listRooms(Principal $actor): array
     {
         $items = array_map(fn (array $room): array => [
@@ -356,7 +367,7 @@ final class RoomAuthority
     public function metrics(): array
     {
         return ['connections' => count($this->connections), 'cached_rooms' => count($this->events),
-            'max_cached_versions_per_room' => $this->peakVersions, 'max_pending' => $this->peakPending];
+            'max_cached_versions_per_room' => $this->peakVersions, 'max_pending' => $this->peakPending, ...$this->game->presentationPeaks()];
     }
 
     private function advance(string $room, int $now, bool $sweep): void
@@ -545,14 +556,15 @@ final class RoomAuthority
         $this->rooms->authorizeCommand($actor, $type, $room, $payload, $prepared);
     }
 
-    private function isSeated(string $room, ?string $player): bool
+    private function isSeated(string $room, ?string $player, bool $includePending = true): bool
     {
         if ($player === null) {
             return false;
         }
         return $this->store->one(
-            "SELECT 1 FROM room_seats WHERE room_id=? AND coalesce(player_id,guest_id)=? AND status IN ('occupied','pending_leave')",
-            [$room, $player],
+            "SELECT 1 FROM room_seats WHERE room_id=? AND coalesce(player_id,guest_id)=?
+             AND (status='occupied' OR (? AND status='pending_leave'))",
+            [$room, $player, $includePending],
         ) !== null;
     }
 

@@ -101,6 +101,7 @@ export type Receipt = { room_id: string; state_version: number; outcome: string;
 export type TableAction = {
   type: 'action'; player_id: string; phase: string; action: Action; committed: number; round_total: number
   source: 'player' | 'bot' | 'timeout' | 'safety'
+  all_in_category?: 'short_call' | 'full_call' | 'short_opening_bet' | 'full_opening_bet' | 'short_raise' | 'full_raise'
 }
 export type TableEvent = { seq: number } & (TableAction
   | { type: 'hand_started' }
@@ -113,4 +114,17 @@ export type TableEvent = { seq: number } & (TableAction
 export type PersonalResult = { net_game_profit: number; pot_awarded: number }
 export type HandSummary = {
   hand_id: string; status: 'settled'; reason: string; awards: { name: string; amount: number }[]; personal?: PersonalResult
+}
+
+export type HandRankView = { category: string; royal_flush: boolean; tiebreak: number[]; best_five: string[] }
+type Payout = { player_id: string; name: string; amount: number }
+export type SettlementDetail = {
+  room_id: string; hand_id: string; status: 'settled'; reason: string; board: string[]; total_pot: number
+  winners: (Payout & { revealed_cards: string[]; hand_rank: HandRankView | null })[]
+  pots: { pot_no: number; amount: number; payouts: Payout[] }[]
+  personal?: PersonalResult & {
+    player_id: string; folded: boolean; hole_cards: string[]; hand_rank: HandRankView | null
+    rank_basis: 'showdown' | 'folded_reference' | 'uncontested_reference'
+    gross_committed: number; uncalled_returned: number; net_committed: number
+  }
 }

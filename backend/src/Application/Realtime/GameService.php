@@ -40,8 +40,10 @@ final class GameService
     private array $pendingActions = [];
     /** @var array<string, array{plan:PreparedCommand,version:int,attendees:array}> */
     private array $pendingStarts = [];
-    /** @var array<string, list<HandPresentation>> */
+    /** @var array<string, array<string, SettledHandPresentation>> */
     private array $history = [];
+    private int $peakHandEvents = 0;
+    private int $peakSettledHands = 0;
     private readonly BotDecisionContextFactory $botContext;
     private readonly BotDecisionRunner $botRunner;
     private readonly BotStrategy $strategy;
@@ -162,7 +164,7 @@ final class GameService
         $candidate = new LiveHand($hand, $profiles, ($config['action_seconds'] ?? 30) * 1_000,
             ($config['disconnect_seconds'] ?? 120) * 1_000, $blindPlayers,
             $config['action_observation_ms'], $config['settlement_display_ms'],
-            new HandPresentation($hand->handId(), array_intersect_key(
+            new HandPresentation(array_intersect_key(
                 array_column($this->rooms->seats($roomId), 'display_name', 'player_id'), array_flip($hand->publicSeats()),
             )));
         $time = $this->clock->now();
@@ -397,8 +399,19 @@ final class GameService
         return [
             'hand_events' => $hand?->presentation->events() ?? [],
             'hand_names' => (object) ($hand?->presentation->names ?? []),
-            'recent_hands' => array_map(static fn (HandPresentation $item): array => $item->summary($viewer), $this->history[$roomId] ?? []),
+            'recent_hands' => array_values(array_map(static fn (SettledHandPresentation $item): array => $item->summary($viewer), $this->history[$roomId] ?? [])),
         ];
+    }
+
+    public function settlementPresentation(string $roomId, string $handId, ?string $viewer): array
+    {
+        $settled = $this->history[$roomId][$handId] ?? throw new ApplicationError('RESOURCE_NOT_FOUND', 404);
+        return $settled->detail($viewer);
+    }
+
+    public function presentationPeaks(): array
+    {
+        return ['max_hand_events' => $this->peakHandEvents, 'max_recent_hands' => $this->peakSettledHands];
     }
 
     /** Caller supplies only the verified, currently seated viewer's player ID. */
@@ -575,9 +588,13 @@ final class GameService
     private function installHand(string $roomId, LiveHand $live, ?string $source = null): void
     {
         $live->presentation->capture($live->hand, $source ?? 'player');
+        $this->peakHandEvents = max($this->peakHandEvents, count($live->presentation->events()));
         if ($live->hand->phase() === HandPhase::Settled) {
-            $this->history[$roomId][] = $live->presentation;
-            $this->history[$roomId] = array_slice($this->history[$roomId], -20);
+            $this->history[$roomId][$live->hand->handId()] = SettledHandPresentation::fromHand(
+                $live->hand, $live->presentation->names, array_map('strval', array_keys($live->botProfiles)),
+            );
+            $this->history[$roomId] = array_slice($this->history[$roomId], -20, preserve_keys: true);
+            $this->peakSettledHands = max($this->peakSettledHands, count($this->history[$roomId]));
         }
         $this->scheduleTurn($live, afterAction: $source !== null);
         $this->hands[$roomId] = $live;

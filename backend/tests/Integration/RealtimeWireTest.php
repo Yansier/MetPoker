@@ -15,6 +15,59 @@ use PHPUnit\Framework\TestCase;
 #[Group('realtime')]
 final class RealtimeWireTest extends TestCase
 {
+    public function testRecentSettlementHttpAllowsOnlyCurrentParticipantPrivateData(): void
+    {
+        $server = new WireServerFixture();
+        try {
+            $server->start();
+            $owner = new WireHttpClient($server->http);
+            $peer = new WireHttpClient($server->secondHttp, $server->origin);
+            $spectator = new WireHttpClient($server->http);
+            $ownerId = $this->ok($owner->login('wire_owner', $server->password))['account']['player_id'];
+            $peerId = $this->ok($peer->login('wire_player', $server->password))['account']['player_id'];
+            $this->ok($spectator->login('wire_spectator', $server->password));
+            $room = $this->ok($peer->request('POST', '/rooms', ['type' => 'normal', 'auto_next_hand' => false]))['room_id'];
+            $path = '/rooms/' . $room;
+            $this->ok($owner->request('POST', $path . '/join'));
+            $this->ok($spectator->request('POST', $path . '/join', ['spectator' => true]));
+            $this->ok($owner->request('POST', $path . '/seats/1/requests', ['amount' => 5_000]));
+            $this->ok($peer->request('POST', $path . '/seats/2/requests', ['amount' => 5_000]));
+            $one = $this->connect($server, $owner, $room);
+            $two = $this->connect($server, $peer, $room);
+            $this->ok($owner->request('POST', $path . '/ready', ['ready' => true]));
+            $this->ok($peer->request('POST', $path . '/ready', ['ready' => true]));
+            $hand = $this->waitForHand($one);
+            $peerHand = $this->waitForHand($two);
+            $detailPath = $path . '/hands/' . $hand['hand_id'] . '/presentation';
+            self::assertSame(404, $owner->request('GET', $detailPath)['status']);
+            $actor = $hand['acting_player_id'] === $ownerId ? $one : $two;
+            $actor->send(['type' => 'game.action', 'request_id' => 'presentation-fold', 'room_id' => $room,
+                'hand_id' => $hand['hand_id'], 'turn_id' => $hand['turn_id'], 'payload' => ['action' => 'fold']]);
+            $actor->waitFor('game.action.accepted', 'presentation-fold');
+
+            $adminView = $this->ok($owner->request('GET', $detailPath));
+            $peerView = $this->ok($peer->request('GET', $detailPath));
+            $public = $this->ok($spectator->request('GET', $detailPath));
+            self::assertSame([$ownerId, $hand['hole_cards']], [$adminView['personal']['player_id'], $adminView['personal']['hole_cards']]);
+            self::assertSame([$peerId, $peerHand['hole_cards']], [$peerView['personal']['player_id'], $peerView['personal']['hole_cards']]);
+            self::assertArrayNotHasKey('personal', $public);
+            self::assertSame([], $public['winners'][0]['revealed_cards']);
+            self::assertSame($public, array_diff_key($adminView, ['personal' => true]));
+            self::assertSame($public, array_diff_key($peerView, ['personal' => true]));
+            $wrongRoom = $this->ok($owner->request('POST', '/rooms', ['type' => 'normal']))['room_id'];
+            self::assertSame(404, $owner->request('GET', '/rooms/' . $wrongRoom . '/hands/' . $hand['hand_id'] . '/presentation')['status']);
+            self::assertSame(403, $spectator->request('GET', '/rooms/' . $wrongRoom . '/hands/' . $hand['hand_id'] . '/presentation')['status']);
+            $this->ok($owner->request('DELETE', $path . '/seats/1'));
+            self::assertSame($public, $this->ok($owner->request('GET', $detailPath)));
+            $this->ok($owner->request('POST', '/auth/logout'));
+            self::assertSame(401, $owner->request('GET', $detailPath)['status']);
+            $one->close();
+            $two->close();
+        } finally {
+            $server->close();
+        }
+    }
+
     public function testTwoIndependentHttpEntrypointsAndThreeWebSocketsShareTheAuthority(): void
     {
         $server = new WireServerFixture();

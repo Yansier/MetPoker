@@ -28,6 +28,7 @@ final readonly class RoomRoute
         $table = [
             ['POST', '/api/v1/rooms', 'room.create', 201, ['type' => 'tag'], self::CONFIG],
             ['GET', self::ROOM, 'room.summary', 200],
+            ['GET', self::ROOM . '/hands/([^/]+)/presentation', 'room.hand.presentation', 200, [], [], 'hand_id'],
             ['PATCH', self::ROOM, 'room.config', 200, [], self::CONFIG + self::VERSION],
             ['POST', self::ROOM . '/join', 'room.join', 200, [], ['password' => 'room_password', 'spectator' => 'bool']],
             ['POST', self::ROOM . '/seats/([0-9]{1,2})/requests', 'room.seat', 200, [], ['amount' => 'chips', 'replace_bot' => 'bool'] + self::VERSION, 'seat_no'],
@@ -55,6 +56,7 @@ final readonly class RoomRoute
                 'seat_no' => ['seat_no' => self::value('seat', (int) $matches[2])],
                 'player_id' => ['player_id' => Input::pathId($matches[2])],
                 'admission_request_id' => ['request_id' => Input::pathId($matches[2])],
+                'hand_id' => ['hand_id' => Input::pathId($matches[2])],
                 default => [],
             };
             return new self($entry[2], isset($matches[1]) ? Input::pathId($matches[1]) : null,

@@ -124,6 +124,7 @@ final class BridgeServer
         }
         return match (true) {
             $type === 'room.summary' => $this->authority->summary($actor, $id),
+            $type === 'room.hand.presentation' => $this->authority->settlementPresentation($actor, $id, $message['payload']->hand_id),
             $type === 'room.bot.directory' => $this->authority->botDirectory($actor, $id),
             $type === 'room.seat.receipt' => $this->authority->seatReceipt($actor, $id, $message['payload']->request_id),
             $type === 'room.admin.list' => $this->authority->listRooms($actor),

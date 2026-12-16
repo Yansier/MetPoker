@@ -10,12 +10,14 @@ import { useIdentity } from '../stores/identity'
 import { chipNumber, chips, countdown, difficultyLabels, queuedLabel, windowRemaining } from '../utils/poker'
 import { autoFillKey, botStrategies, isBotStrategy, loadBotPreference, orderedBots } from '../utils/botFill'
 import type { BotStrategy } from '../utils/botFill'
-import type { Action, DirectoryBot, Receipt, Room } from '../types'
+import type { Action, DirectoryBot, Receipt, Room, TableAction } from '../types'
 import { AudioService, EventCursor, audioPreference } from '../realtime/audio'
+import { saveSettlementPreference, settlementPreference, useSettlementDetails } from '../realtime/settlement'
 import { signedChips } from '../utils/handRecords'
 import PokerTable from '../components/poker/PokerTable.vue'
 import ActionBar from '../components/poker/ActionBar.vue'
 import HandRecords from '../components/poker/HandRecords.vue'
+import SettlementDialog from '../components/poker/SettlementDialog.vue'
 import RoomForm from '../components/room/RoomForm.vue'
 
 const route = useRoute()
@@ -64,6 +66,10 @@ watch(sound, value => { audio.set(value); unlockAudio() }, { deep: true })
 let audioCursor = new EventCursor()
 let soundedTurn = ''
 const notifyHand = ref('')
+const newSettlement = ref('')
+const settlementMode = ref(settlementPreference())
+watch(settlementMode, mode => saveSettlementPreference(mode))
+const actionEffect = ref<{ hand: string; event: TableAction & { seq: number }; briefUntil: number }>()
 let channel: RoomChannel | null = null
 let epoch = 0
 let lastWalletKey = ''
@@ -75,6 +81,11 @@ const gameLocked = computed(() => !live.value || busy.value || awaiting.value
   || !!(uncertain.value && !uncertain.value.path.endsWith('/bots')))
 const locked = computed(() => gameLocked.value || filling.value || !!uncertain.value)
 const ownSeat = computed(() => room.value?.seats.find(item => item.player_id === player.value))
+const { selected: checkingHand, detail: settlementDetail, problem: settlementProblem, open: showSettlement, close: closeSettlement } = useSettlementDetails(() => {
+  if (!live.value || !room.value || !player.value) return null
+  const seat = ownSeat.value
+  return { room: room.value.room_id, player: player.value, seat: seat?.status === 'occupied' ? room.value.seat_generation ?? seat.seat_no : null }
+})
 function sameSeat(target: { generation: number; roomId: string; playerId: string }) {
   return room.value?.room_id === target.roomId && player.value === target.playerId
     && ownSeat.value?.status === 'occupied' && room.value?.seat_generation === target.generation
@@ -109,6 +120,26 @@ const displayRemaining = computed(() => {
   const hand = room.value?.hand
   return hand && meta.value ? windowRemaining(hand.settlement_remaining_ms, hand.paused, meta.value.receivedAt, now.value) : 0
 })
+const recentAction = computed(() => {
+  const effect = actionEffect.value
+  return live.value && effect && effect.hand === room.value?.hand?.hand_id
+    && (observing.value || now.value < effect.briefUntil) ? effect.event : undefined
+})
+const liveSettlementState = computed(() => {
+  const hand = room.value?.hand
+  let text: string
+  let urgent = false
+  const prefix = hand && hand.hand_id !== checkingHand.value ? '下一手已开始 · ' : ''
+  if (!live.value) text = closed.value ? '房间已关闭' : '连接未确认，正在重新同步牌桌'
+  else if (hand?.paused) text = prefix + (hand.pause_reasons.includes('disconnect') ? '断线保留中，牌桌暂停' : '牌桌已暂停')
+  else if (hand?.end_reason) text = displayRemaining.value > 0 || observing.value ? '正在结算展示' : '等待下一手'
+  else if (observing.value) text = prefix + '观察上一行动'
+  else if (hand?.acting_player_id && hand.acting_player_id === player.value) {
+    urgent = remaining.value > 0
+    text = prefix + (urgent ? `轮到你行动，剩余 ${Math.ceil(remaining.value / 1000)} 秒` : '等待服务端确认行动期限')
+  } else text = hand?.acting_player_id ? prefix + '等待其他玩家行动' : '等待玩家准备'
+  return { text, urgent }
+})
 const personalResult = computed(() => {
   const current = room.value
   if (!live.value || !current?.hand?.end_reason || notifyHand.value !== current.hand.hand_id || displayRemaining.value <= 0) return undefined
@@ -132,6 +163,7 @@ const labels: Record<Connection, string> = {
 
 function tell(text: string, failure = false) { message.value = text; bad.value = failure }
 function discardPrivate() {
+  actionEffect.value = undefined
   if (!room.value?.hand) return
   const { hole_cards, legal_actions, ...publicHand } = room.value.hand
   room.value = { ...room.value, hand: publicHand, recent_hands: room.value.recent_hands.map(({ personal, ...item }) => item) }
@@ -175,17 +207,32 @@ async function wallet() {
 function roomUpdate(update: Update) {
   const hand = update.room.hand
   const previous = meta.value
+  let settledNow = false
   if (hand) {
     const fresh = update.animate && previous !== null && update.room.state_version === previous.room.state_version + 1
     const events = audioCursor.advance(hand.hand_id, update.room.hand_events, fresh)
     audio.events(events)
     if (!update.animate) soundedTurn = hand.hand_id + ':' + hand.turn_id
-    if (events.some(event => event.type === 'settled')) notifyHand.value = hand.hand_id
+    const action = events.slice().reverse().find(event => event.type === 'action')
+    if (action) {
+      actionEffect.value = { hand: hand.hand_id, event: action,
+        briefUntil: hand.action_available_in_ms > 0 ? 0 : update.receivedAt + 700 }
+    }
+    if (events.some(event => event.type === 'settled')) {
+      settledNow = true
+      notifyHand.value = hand.hand_id
+      newSettlement.value = hand.hand_id
+    }
   }
   if (!update.animate || !hand?.end_reason) notifyHand.value = ''
   now.value = update.receivedAt
   meta.value = update
   room.value = update.room
+  if (hand && settledNow
+      && !checkingHand.value && settlementMode.value === 'detailed' && ownSeat.value?.status === 'occupied'
+      && update.room.recent_hands.some(item => item.hand_id === hand.hand_id && item.personal)) {
+    showSettlement(hand.hand_id)
+  }
   for (const item of update.room.queued_results) {
     queued.value[item.request_id] = queuedLabel(item.status, errorLabel(item.code ?? 'VALIDATION_ERROR'))
     if (retained.value[item.request_id]) {
@@ -211,6 +258,9 @@ async function socketError(code: string, token: number) {
 }
 async function open() {
   const token = ++epoch
+  closeSettlement()
+  actionEffect.value = undefined
+  newSettlement.value = ''
   channel?.stop()
   channel = null
   connection.value = 'idle'
@@ -544,14 +594,16 @@ async function copy(kind: 'code' | 'link') {
             <span>底池奖励 {{ chips(personalResult.pot_awarded) }}</span>
             <span class="fine muted">{{ room.hand?.paused ? '已暂停' : preparingNext ? '下一手最早 ' + Math.ceil(Math.max(displayRemaining, observationRemaining) / 1000) + ' 秒后' : '等待准备' }}</span>
           </div>
-          <PokerTable :room="room" :player="player" :animate="meta?.animate ?? false" :observing="observing" :ready="!locked && !room.closing" @seat="chooseSeat" />
-          <section class="turn-panel panel" aria-label="行动区">
+          <PokerTable :room="room" :player="player" :animate="meta?.animate ?? false" :observing="observing" :live="live" :settling="observing || displayRemaining > 0"
+            :remaining="remaining" :recent-action="recentAction" :ready="!locked && !room.closing" @seat="chooseSeat" />
+          <section class="turn-panel panel" aria-label="行动区" tabindex="-1">
             <div class="section-heading">
               <div>
                 <h2>{{ !live ? '等待连接' : room.hand?.paused ? '牌桌已暂停' : observing ? '观察上一行动' : room.hand?.acting_player_id === player ? '轮到你行动' : room.hand?.acting_player_id ? '等待其他玩家' : '牌桌操作' }}</h2>
                 <p class="fine muted">{{ room.viewer_role === 'spectator' ? '旁观视角' : ownSeat?.ready ? '你已准备' : '入座后准备即可参与下一手' }}</p>
               </div>
-              <span v-if="live && room.hand?.acting_player_id" class="turn-clock" aria-label="剩余行动时间">{{ Math.ceil(remaining / 1000) }} s</span>
+              <span v-if="live && room.hand?.acting_player_id && !room.hand.paused" class="turn-clock"
+                aria-label="剩余行动时间" :title="observing ? '行动时间尚未开始' : undefined">{{ Math.ceil(remaining / 1000) }} s</span>
               <button v-if="!live && !closed" class="btn btn-outline compact" @click="channel?.reconnect()">重新连接</button>
               <button v-else-if="awaiting && message && bad" class="btn btn-outline compact" @click="channel?.reconnect()">重试原行动</button>
             </div>
@@ -593,7 +645,10 @@ async function copy(kind: 'code' | 'link') {
             <div><dt>行动时间</dt><dd>{{ room.config.action_seconds }} 秒</dd></div>
             <div><dt>旁观</dt><dd>{{ room.config.allow_spectators ? '允许' : '关闭' }}</dd></div>
           </dl>
-          <HandRecords :room="room" />
+          <HandRecords :room="room" @detail="showSettlement" />
+          <label class="settlement-preference">手牌结算展示方式<select v-model="settlementMode">
+            <option value="detailed">详细结算弹窗</option><option value="simple">简洁结算面板</option>
+          </select></label>
           <div class="game-audio">
             <label class="checkbox"><input v-model="sound.enabled" type="checkbox">游戏音效</label>
             <label>音量 {{ sound.volume }}% <input v-model.number="sound.volume" type="range" min="0" max="100" aria-label="游戏音量" :disabled="!sound.enabled"></label>
@@ -649,5 +704,8 @@ async function copy(kind: 'code' | 'link') {
       <p v-if="message" class="notice error" role="alert">{{ message }}</p>
       <button v-if="message && !joinNeeded" class="btn btn-outline" @click="open">重新读取</button>
     </section>
+    <SettlementDialog v-if="checkingHand" :hand-id="checkingHand" :detail="settlementDetail" :problem="settlementProblem"
+      :live="live" :live-state="liveSettlementState" :newer="newSettlement !== checkingHand ? newSettlement : ''"
+      @close="closeSettlement" @latest="showSettlement" />
   </div>
 </template>

@@ -15,9 +15,8 @@ final class HandPresentation
     private int $sequence = 0;
     private string $phase = 'PREFLOP';
     private array $events = [];
-    private ?SettlementResult $result = null;
 
-    public function __construct(private readonly string $handId, public readonly array $names)
+    public function __construct(public readonly array $names)
     {
         $this->append('hand_started');
     }
@@ -32,7 +31,8 @@ final class HandPresentation
                     break;
                 case 'player_acted':
                     $this->append('action', ['player_id' => $p['player_id'], 'phase' => $this->phase, 'action' => $p['action'],
-                        'committed' => $p['committed'], 'round_total' => $p['round_total'], 'source' => $source]);
+                        'committed' => $p['committed'], 'round_total' => $p['round_total'], 'source' => $source,
+                        ...($p['all_in_category'] === null ? [] : ['all_in_category' => $p['all_in_category']])]);
                     break;
                 case 'board_dealt':
                     $this->phase = $p['phase'];
@@ -45,8 +45,7 @@ final class HandPresentation
                     $this->append('reveal', ['cards_by_player' => (object) $p['players']]);
                     break;
                 case 'hand_settled':
-                    $this->result = $hand->settlement();
-                    $this->captureSettlement();
+                    $this->captureSettlement($hand->settlement());
                     break;
             }
         }
@@ -58,24 +57,10 @@ final class HandPresentation
         return $this->events;
     }
 
-    public function summary(?string $viewer): array
-    {
-        $result = $this->result;
-        $own = $viewer === null ? null : ($result->players[$viewer] ?? null);
-        $awards = [];
-        foreach ($result->players as $player) {
-            if ($player->potAwarded > 0) {
-                $awards[] = ['name' => $this->names[$player->playerId] ?? $player->playerId, 'amount' => $player->potAwarded];
-            }
-        }
-        return ['hand_id' => $this->handId, 'status' => 'settled', 'reason' => $result->endReason->value, 'awards' => $awards,
-            ...($own === null ? [] : ['personal' => ['net_game_profit' => $own->netGameProfit, 'pot_awarded' => $own->potAwarded]])];
-    }
-
-    private function captureSettlement(): void
+    private function captureSettlement(SettlementResult $result): void
     {
         // A pre-runout reveal already records every legally exposed all-in hand.
-        $revealed = $this->result->revealedHoleCards;
+        $revealed = $result->revealedHoleCards;
         foreach ($this->events as $event) {
             if ($event['type'] === 'reveal') {
                 $revealed = array_diff_key($revealed, (array) $event['cards_by_player']);
@@ -84,10 +69,10 @@ final class HandPresentation
         if ($revealed !== []) {
             $this->append('reveal', ['cards_by_player' => (object) $revealed]);
         }
-        foreach ($this->result->potAwards as $index => $award) {
+        foreach ($result->potAwards as $index => $award) {
             $this->append('award', ['pot_no' => $index, 'amount' => $award->pot->amount, 'awards' => (object) $award->amountsByPlayer]);
         }
-        $this->append('settled', ['reason' => $this->result->endReason->value]);
+        $this->append('settled', ['reason' => $result->endReason->value]);
     }
 
     private function append(string $type, array $fields = []): void

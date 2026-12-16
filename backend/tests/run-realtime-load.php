@@ -30,11 +30,16 @@ final class RealtimeLoad
     private int $rejections = 0;
     private int $illegalAccepted = 0;
     private int $unexpectedDisconnects = 0;
+    private bool $readDetails = false;
+    private array $detailLatency = [];
+    private int $detailBytes = 0;
+    private int $nextDetailRead = 0;
     private array $exercise = ['spectator_sync' => false, 'invalid_rejected' => false, 'reconnected' => false, 'reconnect_restored' => false,
         'top_up_requested' => false, 'top_up_applied' => false, 'leave_requested' => false, 'leave_applied' => false, 'reseated' => false];
 
-    public function run(int $warmup, int $seconds, int $minimum, int $seed, bool $example = false): array
+    public function run(int $warmup, int $seconds, int $minimum, int $seed, bool $example = false, bool $readDetails = false): array
     {
+        $this->readDetails = $readDetails;
         mt_srand($seed);
         $this->directory = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'metpoker-load-' . bin2hex(random_bytes(10));
         if (!mkdir($this->directory, 0700)) {
@@ -91,8 +96,15 @@ final class RealtimeLoad
             $cleanup['remaining_escrow'] = $accounting['escrow_total'];
             $report = $this->report($worker, $seed, $warmup, $seconds, $minimum, $measure, $finish, $accounting, $cleanup, $assetBaseline);
             $report['settled_formal_hands_before_shutdown'] = $settledDuringRun;
+            if ($readDetails) {
+                $report['detail_latency_ms'] = self::percentiles($this->detailLatency);
+                $report['detail_peak_bytes'] = $this->detailBytes;
+            }
+            $peaks = $report['queue_and_connection_peaks'];
             $report['passed'] = $report['actions'] >= $minimum && $report['command_latency_ms']['p95'] <= 250
                 && $report['command_latency_ms']['p99'] <= 1_000 && $report['event_loop_lag_ms']['p99'] <= 100
+                && $peaks['max_recent_hands'] <= 20 && $peaks['max_hand_events'] <= 96 && $peaks['peak_frame_bytes'] <= 131_058
+                && (!$readDetails || count($this->detailLatency) > 0)
                 && array_sum($report['errors']) === 0 && array_sum($cleanup) === 0
                 && (!$operations || !in_array(false, $this->exercise, true)) && (!$example || $settledDuringRun > 0);
             if (!$report['passed']) {
@@ -216,6 +228,10 @@ final class RealtimeLoad
             }
             if ($operations && $elapsed > 3_000) {
                 $this->exerciseRooms($elapsed, $port, $origin);
+            }
+            if ($this->readDetails && $elapsed >= $this->nextDetailRead) {
+                $this->sampleDetails();
+                $this->nextDetailRead = $elapsed + 1_000;
             }
             foreach ($this->rooms as $roomId => $room) {
                 $hand = $room['hand'];
@@ -348,6 +364,33 @@ final class RealtimeLoad
                     && in_array($player, array_column($room['state']['seats'] ?? [], 'player_id'), true)) {
                     self::data($client['http']->request('POST', $path . '/ready', ['ready' => true]), 'ready again');
                     $this->exercise['reseated'] = true;
+                }
+            }
+        }
+    }
+
+    private function sampleDetails(): void
+    {
+        foreach ($this->rooms as $roomId => $room) {
+            $summaries = $room['state']['recent_hands'] ?? [];
+            if ($summaries === []) {
+                continue;
+            }
+            $id = $summaries[array_key_last($summaries)]['hand_id'];
+            $path = '/rooms/' . $roomId . '/hands/' . $id . '/presentation';
+            foreach ($this->clients as $viewer) {
+                if ($viewer['room'] !== $roomId || !in_array($viewer['seat'], [1, null], true)) {
+                    continue;
+                }
+                $began = self::now();
+                $detail = self::data($viewer['http']->request('GET', $path), 'settlement detail');
+                $this->detailLatency[] = self::now() - $began;
+                $this->detailBytes = max($this->detailBytes, strlen(json_encode($detail, JSON_THROW_ON_ERROR)));
+                if ($id !== $detail['hand_id'] || ($viewer['seat'] === null && isset($detail['personal']))) {
+                    ++$this->privacyErrors;
+                }
+                if ($viewer['seat'] === null) {
+                    break;
                 }
             }
         }
@@ -534,8 +577,8 @@ final class RealtimeLoad
     }
 }
 
-$options = getopt('', ['warmup:', 'seconds:', 'min-actions:', 'seed:', 'example']);
+$options = getopt('', ['warmup:', 'seconds:', 'min-actions:', 'seed:', 'example', 'detail-reads']);
 $result = (new RealtimeLoad())->run((int) ($options['warmup'] ?? 30), (int) ($options['seconds'] ?? 360),
-    (int) ($options['min-actions'] ?? 500), (int) ($options['seed'] ?? 20261202), isset($options['example']));
+    (int) ($options['min-actions'] ?? 500), (int) ($options['seed'] ?? 20261202), isset($options['example']), isset($options['detail-reads']));
 fwrite(STDOUT, json_encode($result, JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT) . PHP_EOL);
 exit($result['passed'] ? 0 : 1);

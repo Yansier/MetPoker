@@ -1,15 +1,25 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import PokerCard from './PokerCard.vue'
-import type { Room } from '../../types'
+import type { Room, TableAction } from '../../types'
 import { chips, difficultyLabels, phaseLabels, seatLayout } from '../../utils/poker'
-import { eventText, seatActions } from '../../utils/handRecords'
+import { seatActions, tableActionLabel } from '../../utils/handRecords'
 
-const props = defineProps<{ room: Room; player: string; animate: boolean; ready: boolean; observing?: boolean }>()
+const props = defineProps<{ room: Room; player: string; animate: boolean; ready: boolean; observing: boolean;
+  live: boolean; settling: boolean; remaining: number; recentAction?: TableAction & { seq: number } }>()
 const emit = defineEmits<{ seat: [number, boolean] }>()
 const activeHand = computed(() => props.room.hand?.end_reason ? null : props.room.hand)
 const labels = computed(() => seatActions(props.room.hand_events, props.room.hand?.phase ?? '', props.observing === true))
-const lastAction = computed(() => props.room.hand_events.slice().reverse().find(event => event.type === 'action'))
+const turn = computed(() => {
+  if (!activeHand.value?.acting_player_id || !props.live) return 'waiting'
+  if (activeHand.value.paused) return 'paused'
+  if (props.observing) return 'observing'
+  return 'acting'
+})
+const turnLabel = { waiting: '等待行动', paused: '已暂停', observing: '观察后行动', acting: '行动中' }
+const badgeText = computed(() => props.recentAction ? tableActionLabel(props.recentAction) : '')
+const badgeKey = computed(() => `${props.room.hand?.hand_id}:${props.recentAction?.seq}`)
+const localBadge = computed(() => props.room.seats.some(seat => seat.player_id === props.recentAction?.player_id))
 const layout = computed(() => seatLayout(props.room.config.max_seats,
   props.room.seats.find(seat => seat.player_id === props.player)?.seat_no))
 const seats = computed(() => layout.value.map(position => {
@@ -29,11 +39,16 @@ function nameOf(id: string) {
 
 <template>
   <section class="table-shell" aria-label="牌桌" :class="{ 'with-motion': animate }" :data-hand-id="room.hand?.hand_id" :data-turn-id="room.hand?.turn_id" :data-version="room.state_version">
-    <div class="poker-table">
+    <div class="poker-table" :class="{ 'dense-table': room.config.max_seats >= 7 }">
       <div class="table-rail" aria-hidden="true"></div>
       <div class="felt-center">
-        <div class="table-round">{{ room.hand ? phaseLabels[room.hand.phase.toLowerCase()] ?? room.hand.phase : '等待开局' }}</div>
-        <div v-if="room.hand?.end_reason && observing && lastAction" class="table-round fine table-last-action" :title="eventText(lastAction, nameOf)">{{ eventText(lastAction, nameOf) }}</div>
+        <div class="table-round">{{ !live && !room.hand?.end_reason ? '等待同步' : room.hand?.paused ? '牌桌已暂停'
+          : room.hand?.end_reason ? (settling ? '本手结算' : '等待下一手')
+          : room.hand ? phaseLabels[room.hand.phase.toLowerCase()] ?? room.hand.phase : '等待开局' }}</div>
+        <div v-if="recentAction" :key="badgeKey" class="table-action-pop table-action-center" :class="['pop-' + recentAction.action, { 'no-local': !localBadge }]"
+          :title="nameOf(recentAction.player_id) + ' ' + badgeText">
+          <span class="table-action-name">{{ nameOf(recentAction.player_id) }}</span><span class="table-action-amount">{{ badgeText }}</span>
+        </div>
         <div class="community-cards" aria-label="公共牌">
           <PokerCard v-for="index in 5" :key="(room.hand?.hand_id ?? '-') + ':' + index + ':' + (room.hand?.board[index - 1] ?? '-')" :code="room.hand?.board[index - 1]" slot />
         </div>
@@ -46,7 +61,9 @@ function nameOf(id: string) {
           <div class="seat-holding" :class="{ folded: entry.live?.folded }" v-if="entry.live && (!entry.live.folded || entry.cards?.length)">
             <PokerCard v-for="index in 2" :key="(room.hand?.hand_id ?? '-') + ':' + (entry.cards?.[index - 1] ?? index)" :code="entry.cards?.[index - 1]" />
           </div>
-          <div class="seat-card" :class="{ 'acting-seat': entry.occupant.player_id === room.hand?.acting_player_id && !room.hand?.paused, 'own-seat': entry.self }"
+          <div class="seat-card" :class="{ 'acting-seat': entry.occupant.player_id === activeHand?.acting_player_id && turn === 'acting',
+            'next-seat': entry.occupant.player_id === activeHand?.acting_player_id && (turn === 'observing' || turn === 'paused'),
+            'own-seat': entry.self, 'folded-seat': entry.live?.folded }"
             :data-player="entry.occupant.player_id">
             <span class="seat-avatar" aria-hidden="true">{{ entry.occupant.display_name.slice(0, 1) }}</span>
             <span class="seat-label"><strong :title="entry.occupant.display_name">{{ entry.occupant.display_name }}</strong>
@@ -55,14 +72,19 @@ function nameOf(id: string) {
             </span>
             <span class="seat-stack">{{ entry.live || entry.occupant.stack !== null ? chips(entry.live?.stack ?? entry.occupant.stack ?? 0) : '—' }}</span>
             <span class="seat-status">
-              <span v-if="entry.live && labels[entry.occupant.player_id]" class="seat-action" :title="labels[entry.occupant.player_id]">{{ labels[entry.occupant.player_id] }}</span>
+              <span v-if="entry.occupant.player_id === activeHand?.acting_player_id && turn !== 'waiting'" class="seat-turn">{{ turnLabel[turn] }}</span>
               <span v-else-if="entry.live?.folded">已弃牌</span>
               <span v-else-if="entry.live?.all_in">已全押</span>
               <span v-else-if="entry.occupant.status === 'pending_leave'">待离桌</span>
-              <span v-else-if="entry.occupant.player_id === room.hand?.acting_player_id">{{ room.hand.paused ? '暂停' : '行动中' }}</span>
+              <span v-else-if="entry.live && !labels[entry.occupant.player_id]">等待行动</span>
               <span v-else-if="!entry.live">{{ entry.occupant.ready ? '已准备' : '未准备' }}</span>
+              <span v-if="entry.live && labels[entry.occupant.player_id]" class="seat-action" :title="labels[entry.occupant.player_id]">{{ labels[entry.occupant.player_id] }}</span>
             </span>
+            <progress v-if="entry.occupant.player_id === activeHand?.acting_player_id && turn === 'acting' && activeHand.duration_ms > 0"
+              class="seat-timer" :value="remaining" :max="activeHand.duration_ms" aria-label="当前玩家剩余行动时间" />
           </div>
+          <div v-if="recentAction?.player_id === entry.occupant.player_id" :key="badgeKey" class="table-action-pop table-action-local"
+            :class="['pop-' + recentAction.action, { 'pop-from-right': entry.x > 51 }]" :title="badgeText">{{ badgeText }}</div>
           <div class="seat-markers">
             <span v-if="entry.live && activeHand?.button_seat === entry.seat" class="dealer" title="庄家">D</span>
             <span v-if="activeHand?.small_blind_player_id === entry.occupant.player_id" class="blind" title="小盲">SB</span>
