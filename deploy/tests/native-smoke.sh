@@ -140,12 +140,12 @@ with sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True) as db:
 PY
 echo 'Forced authority exit recovered the real escrow and restarted under systemd.'
 
-# The two candidates below only exist inside this disposable runner.
+# The instrumented candidates below only exist inside this disposable runner.
 python3 - "$root" "$package" "$directory" <<'PY'
 import hashlib, json, pathlib, runpy, sys, tarfile, tempfile
 root, original, directory = map(pathlib.Path, sys.argv[1:])
 archive = runpy.run_path(str(root / 'deploy/build.py'))['archive']
-for label in ('updated', 'broken'):
+for label in ('updated', 'nginx-changed', 'nginx-invalid', 'broken', 'web-failure'):
     with tempfile.TemporaryDirectory() as work:
         with tarfile.open(original) as source:
             source.extractall(work, filter='data')
@@ -153,6 +153,12 @@ for label in ('updated', 'broken'):
         git = hashlib.sha1((stage.name + label).encode()).hexdigest()
         (stage / 'manifest.json').unlink()
         (stage / 'version.json').write_text(json.dumps({'format': 1, 'git': git}) + '\n')
+        (directory / (label + '.revision')).write_text(git)
+        if label in ('nginx-changed', 'nginx-invalid'):
+            with (stage / 'deploy/templates/nginx.conf').open('a') as nginx:
+                directive = ('location = /phase-4a-1-probe { return 204; }' if label == 'nginx-changed'
+                             else 'metpoker_fixture_invalid_directive on;')
+                nginx.write('\n' + directive + '\n')
         if label == 'broken':
             (stage / 'backend/public/index.php').write_text('<?php http_response_code(503);')
         archive(stage, directory / (label + '.tar.gz'), git, 0)
@@ -167,6 +173,42 @@ test "$before" = "$(fingerprint)"
 test "$version" != "$(basename "$(readlink "$base/current")")"
 run rollback "$version" --ca-file "$directory/ca.crt"
 test "$before" = "$(fingerprint)"
+
+site_status() {
+  curl --silent --show-error --cacert "$directory/ca.crt" --resolve "$domain:443:127.0.0.1" \
+    --output /dev/null --write-out '%{http_code}' "https://$domain$1"
+}
+services_before=$(sudo systemctl show --property=MainPID --value metpoker-authority.service metpoker-fpm.service)
+site_before=$(sha256sum "$base/nginx-site.conf")
+backups_before=$(sudo ls -1 "$base/backups")
+test "$(site_status /phase-4a-1-probe)" = 200
+reject_nginx_change() {
+  local log="$directory/nginx-protected.log"
+  if run "$@" --ca-file "$directory/ca.crt" >"$log" 2>&1; then
+    cat "$log"
+    printf 'Nginx change was accepted by %s with the live test route still returning %s\n' \
+      "$1" "$(site_status /phase-4a-1-probe)"
+    exit 1
+  fi
+  cat "$log"
+  grep -Fq '需要独立的 Nginx 站点配置更新流程' "$log"
+  test "$version" = "$(basename "$(readlink "$base/current")")"
+  test "$services_before" = "$(sudo systemctl show --property=MainPID --value metpoker-authority.service metpoker-fpm.service)"
+  test "$site_before" = "$(sha256sum "$base/nginx-site.conf")"
+  test "$backups_before" = "$(sudo ls -1 "$base/backups")"
+  test "$before" = "$(fingerprint)"
+  test "$key_before" = "$(sudo sha256sum "$base/data/app.key")"
+  test ! -e "$base/maintenance"
+  test "$(site_status /phase-4a-1-probe)" = 200
+  run doctor --web --ca-file "$directory/ca.crt"
+}
+for label in nginx-changed nginx-invalid; do
+  file="$directory/$label.tar.gz"
+  reject_nginx_change update "$file" --sha256 "$(sha256sum "$file" | cut -d ' ' -f1)"
+done
+reject_nginx_change rollback "$(cat "$directory/nginx-changed.revision")"
+echo 'Rendered Nginx changes were rejected before backup, maintenance, service stop or selection.'
+
 file="$directory/broken.tar.gz"
 if run update "$file" --sha256 "$(sha256sum "$file" | cut -d ' ' -f1)" --ca-file "$directory/ca.crt" >"$directory/broken-update.log" 2>&1; then
   echo 'Unhealthy FPM candidate was accepted'; exit 1
@@ -176,6 +218,22 @@ grep -Fq '独立 PHP-FPM 的应用探针失败。' "$directory/broken-update.log
 grep -Fq '已恢复旧版本并保留维护状态。' "$directory/broken-update.log"
 test -f "$base/maintenance"
 test "$version" = "$(basename "$(readlink "$base/current")")"
+test "$(site_status /profile/account)" = 503
+run start
+run doctor --web --ca-file "$directory/ca.crt"
+
+file="$directory/web-failure.tar.gz"
+if run update "$file" --sha256 "$(sha256sum "$file" | cut -d ' ' -f1)" --ca-file "$directory/site.crt" \
+    >"$directory/web-failure.log" 2>&1; then
+  echo 'Candidate with an untrusted HTTPS probe was accepted'; exit 1
+fi
+cat "$directory/web-failure.log"
+grep -Fq 'CERTIFICATE_VERIFY_FAILED' "$directory/web-failure.log"
+grep -Fq '已恢复旧版本并保留维护状态。' "$directory/web-failure.log"
+test "$version" = "$(basename "$(readlink "$base/current")")"
+test "$(site_status /profile/account)" = 503
+test "$before" = "$(fingerprint)"
+test "$key_before" = "$(sudo sha256sum "$base/data/app.key")"
 run start
 run doctor --web --ca-file "$directory/ca.crt"
 run restart
