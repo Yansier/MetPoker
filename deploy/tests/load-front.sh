@@ -24,6 +24,7 @@ pid $directory/nginx.pid;
 error_log stderr warn;
 events { worker_connections 256; }
 http {
+    access_log off;
     client_body_temp_path $directory;
     proxy_temp_path $directory;
     fastcgi_temp_path $directory;
