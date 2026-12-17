@@ -131,7 +131,11 @@ Phase 3A 系列已通过 Met 最终复审及项目所有者实际游戏体验验
 
 ## Phase 4A.1：Nginx 版本切换保护
 
-普通更新与回退在停服前校验渲染后的 Nginx 片段一致性，并明确共享服务器上的实际进程及 socket 隔离预检。已交付，等待 Met 最终复审。[验收与最新候选包](reviews/PHASE_4A_1_REPORT.md)
+普通更新与回退在停服前校验渲染后的 Nginx 片段一致性，并明确共享服务器上的实际进程及 socket 隔离预检。已通过 Met 最终复审。[阶段验收](reviews/PHASE_4A_1_REPORT.md)
+
+## Phase 4B.0.1：共享运行身份隔离适配
+
+独立 Unix HTTP 网关分隔宝塔 `www` 与专属 FastCGI。Ubuntu 22.04 和 24.04 的原生部署、恢复及双档生产拓扑负载均通过。已交付，等待 Met 定向复审。实际服务器预检和部署须另行授权。[验收与生产候选](reviews/PHASE_4B_0_1_REPORT.md)
 
 ## Phase 4B：正式部署及实际游戏体验验收
 
