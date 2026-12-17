@@ -118,9 +118,9 @@ jobs:
           npm run build
           cd ../backend
           cpus=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')
-          taskset -c "$cpus" php tests/run-realtime-load.php --production-topology > "$RUNNER_TEMP/load-360.json"
+          timeout --kill-after=12s 8m taskset -c "$cpus" php tests/run-realtime-load.php --production-topology > "$RUNNER_TEMP/load-360.json"
           cat "$RUNNER_TEMP/load-360.json"
-          taskset -c "$cpus" php tests/run-realtime-load.php --production-topology --seconds=1800 --min-actions=2500 > "$RUNNER_TEMP/load-1800.json"
+          timeout --kill-after=12s 33m taskset -c "$cpus" php tests/run-realtime-load.php --production-topology --seconds=1800 --min-actions=2500 > "$RUNNER_TEMP/load-1800.json"
           cat "$RUNNER_TEMP/load-1800.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

@@ -559,6 +559,13 @@ final class RealtimeLoad
         foreach (array_reverse($this->children) as $child) {
             if (proc_get_status($child)['running']) {
                 proc_terminate($child);
+                $deadline = self::now() + 5_000;
+                while (proc_get_status($child)['running'] && self::now() < $deadline) {
+                    usleep(20_000);
+                }
+                if (proc_get_status($child)['running']) {
+                    proc_terminate($child, 9);
+                }
             }
             proc_close($child);
         }

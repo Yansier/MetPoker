@@ -70,13 +70,28 @@ fpm_pid=$!
 nginx_pid=
 monitor_pid=
 cleanup() {
-  if [[ -n $monitor_pid ]]; then kill "$monitor_pid" 2>/dev/null || true; fi
-  if [[ -n $nginx_pid ]]; then kill -QUIT "$nginx_pid" 2>/dev/null || true; fi
-  kill -QUIT "$fpm_pid" 2>/dev/null || true
+  local pid attempt
+  local children=("$fpm_pid")
+  if [[ -n $nginx_pid ]]; then children+=("$nginx_pid"); fi
+  if [[ -n $monitor_pid ]]; then children+=("$monitor_pid"); fi
+  kill -TERM "${children[@]}" 2>/dev/null || true
+  for pid in "${children[@]}"; do
+    for ((attempt=0; attempt<10; ++attempt)); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+  done
   wait || true
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT
+for ((attempt=0; attempt<50; ++attempt)); do
+  [[ -S $directory/fpm.sock ]] && break
+  kill -0 "$fpm_pid" 2>/dev/null || break
+  sleep 0.1
+done
+[[ -S $directory/fpm.sock ]] || { echo 'Load PHP-FPM did not create its socket' >&2; exit 1; }
 "$nginx" -p "$directory" -c "$directory/nginx.conf" &
 nginx_pid=$!
 python3 "$root/deploy/tests/load-resources.py" "$directory" "$METPOKER_DB" "$fpm_pid" "$nginx_pid" &
