@@ -366,10 +366,10 @@ class Instance:
 
     def start(self):
         self.cli('db:verify')
-        systemctl('start', FPM)
+        self.start_unit(FPM)
         wait_for(FPM_SOCKET.exists, 'PHP-FPM socket 未就绪。')
         fastcgi_check(self.current / 'backend/public/index.php')
-        systemctl('start', AUTHORITY)
+        self.start_unit(AUTHORITY)
 
         def ready():
             result = self.php('realtime', 'status', ok=False, timeout=5)
@@ -377,6 +377,14 @@ class Instance:
 
         wait_for(ready, '权威进程未就绪，请检查日志。')
         print(json.dumps(self.ledger()))
+
+    @staticmethod
+    def start_unit(unit):
+        if not active(unit):
+            # An explicit, locked maintenance operation gets one start attempt.
+            # systemd still applies its rate limit to automatic restarts.
+            systemctl('reset-failed', unit, ok=False)
+            systemctl('start', unit)
 
     def stop(self):
         self.maintenance.touch(mode=0o644, exist_ok=True)

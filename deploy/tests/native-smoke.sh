@@ -168,9 +168,12 @@ test "$version" != "$(basename "$(readlink "$base/current")")"
 run rollback "$version" --ca-file "$directory/ca.crt"
 test "$before" = "$(fingerprint)"
 file="$directory/broken.tar.gz"
-if run update "$file" --sha256 "$(sha256sum "$file" | cut -d ' ' -f1)" --ca-file "$directory/ca.crt"; then
+if run update "$file" --sha256 "$(sha256sum "$file" | cut -d ' ' -f1)" --ca-file "$directory/ca.crt" >"$directory/broken-update.log" 2>&1; then
   echo 'Unhealthy FPM candidate was accepted'; exit 1
 fi
+cat "$directory/broken-update.log"
+grep -Fq '独立 PHP-FPM 的应用探针失败。' "$directory/broken-update.log"
+grep -Fq '已恢复旧版本并保留维护状态。' "$directory/broken-update.log"
 test -f "$base/maintenance"
 test "$version" = "$(basename "$(readlink "$base/current")")"
 run start

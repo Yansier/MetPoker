@@ -535,6 +535,7 @@ test('3A.1 P2-01 普通加注范围不包括全押目标', async ({ browser }) =
   await buy(peer, id, 2, 2000)
   await ready(owner, id)
   await ready(peer, id)
+  await expect.poll(async () => (await room(owner, id)).hand?.acting_player_id).toBeTruthy()
   const hand = (await room(owner, id)).hand!
   const own = (await call<{ player_id: string }>(owner, '/guest-sessions/me')).player_id
   const actor = hand.acting_player_id === own ? owner : peer

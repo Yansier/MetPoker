@@ -286,7 +286,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; }
   }
   .table-rail { inset: 13% 4%; border-width: 8px; }
   .seat-position { top: clamp(60px,var(--seat-y),calc(100% - 35px)); }
-  .seat-card { grid-template-columns: 15px minmax(0,1fr); padding: 3px; gap: 1px 3px; }
+  .seat-card { grid-template-columns: 15px minmax(0,1fr); padding: 3px; gap: 1px 3px; line-height: 1.2; }
   .seat-avatar { width: 15px; height: 15px; font-size: .62rem; }
   .seat-label strong { font-size: .7rem; }
   .seat-label > span, .seat-status { font-size: .59rem; min-height: 10px; }
