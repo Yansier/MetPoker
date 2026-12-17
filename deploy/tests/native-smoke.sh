@@ -158,8 +158,10 @@ test "$(sudo stat -c '%U:%a' /run/metpoker-fpm/http.sock)" = metpoker-gateway:60
 test "$(sudo stat -c '%U:%G:%a' /run/metpoker-fpm)" = root:metpoker-gateway:750
 test "$(ps -o euser:32= -p "$gateway_before" | xargs)" = metpoker-gateway
 test "$(ps -o euid= --ppid "$(cat "$directory/nginx.pid")" | xargs)" = "$(id -u www)"
+edge_worker=$(pgrep -P "$(cat "$directory/nginx.pid")")
 sudo -u www test ! -r "$base/config/gateway-proxy.conf"
 sudo -u www test ! -r "$base/gateway/nginx.conf"
+sudo -u www test ! -r "/proc/$edge_worker/mem"
 "$python" "$root/deploy/tests/gateway-boundaries.py" "$directory/ca.crt"
 echo 'Shared www PHP-FPM and edge workers retain HTTP and cannot directly reach MetPoker FastCGI or read proxy credentials.'
 for path in /.env /index.php /backend/public/index.php /database/migrations /data/metpoker.sqlite /app.key; do
@@ -176,6 +178,21 @@ certutil -D -d "sql:$HOME/.pki/nssdb" -n 'MetPoker disposable QA CA'
 resources post-browser
 
 old_pid=$(sudo systemctl show metpoker-authority.service --property=MainPID --value)
+before_gateway_crash=$(fingerprint)
+sudo systemctl kill --signal=KILL metpoker-gateway.service
+for ((i=0; i<40; ++i)); do
+  gateway_after=$(sudo systemctl show --property=MainPID --value metpoker-gateway.service)
+  if [[ $gateway_after != 0 && $gateway_after != "$gateway_before" ]] && run status; then break; fi
+  sleep 0.5
+done
+test "$gateway_after" != 0
+test "$gateway_after" != "$gateway_before"
+test "$old_pid" = "$(sudo systemctl show metpoker-authority.service --property=MainPID --value)"
+test "$before_gateway_crash" = "$(fingerprint)"
+run doctor --web --ca-file "$directory/ca.crt"
+neighbor
+echo 'Gateway crash restarted only MetPoker gateway and preserved the active authority and funds.'
+
 sudo systemctl kill --signal=KILL metpoker-authority.service
 for ((i=0; i<60; ++i)); do
   new_pid=$(sudo systemctl show metpoker-authority.service --property=MainPID --value)

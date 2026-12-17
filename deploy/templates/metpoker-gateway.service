@@ -7,10 +7,10 @@ StartLimitBurst=3
 [Service]
 Type=exec
 User=@GATEWAY_USER@
-Group=@GATEWAY_GROUP@
+Group=@NGINX_GROUP@
+SupplementaryGroups=@GATEWAY_GROUP@
 RuntimeDirectory=metpoker-gateway
 RuntimeDirectoryMode=0710
-ExecStartPre=+/usr/bin/chgrp @NGINX_GROUP@ /run/metpoker-gateway
 ExecStartPre=@NGINX@ -q -t -p /run/metpoker-gateway/ -c @BASE@/gateway/nginx.conf
 ExecStart=@NGINX@ -p /run/metpoker-gateway/ -c @BASE@/gateway/nginx.conf
 KillSignal=SIGQUIT

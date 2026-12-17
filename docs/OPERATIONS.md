@@ -21,7 +21,7 @@
 
 FPM 复用同主次版本的二进制启动独立 master，使用 3 个按需子进程及 128 MiB 单请求上限，服务 cgroup 上限 768 MiB。权威服务保留一个 game worker，cgroup 上限 320 MiB。HTTP 网关以独立 nologin 身份运行一个 worker，cgroup 上限 48 MiB。两个原有 TCP 端口继续只监听 IPv4 loopback，API 网关无 TCP 监听。[PHP-FPM 权限说明](https://www.php.net/manual/en/install.fpm.configuration.php) · [Nginx Unix HTTP 代理](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass)
 
-FastCGI 目录为 `root:metpoker-gateway`、模式 `0750`，socket 属主为 `metpoker-gateway`、模式 `0600`。外层共享 `www` 只有 Unix HTTP 网关的连接权限。网关要求独立转发凭证，外层 Nginx 主进程读取 root 专用 include，网关从自己的受限配置读取同一凭证。禁止将配置转储或凭证写入日志和工单。共享 UID 的其他进程可尝试连接 HTTP 网关，访问 FastCGI 和读取凭证应由实际宿主权限验证。这一方案保护本实例的接入链路，整台共享宿主的隔离仍取决于各运行身份和系统约束。
+FastCGI 目录为 `root:metpoker-gateway`、模式 `0750`，socket 属主为 `metpoker-gateway`、模式 `0600`。网关以 `metpoker-gateway` 专用 UID 运行，`www` 主组仅用于共享 HTTP socket 目录，私有附加组允许读取网关配置和进入 FastCGI 目录。外层共享 `www` 只有 Unix HTTP 网关的连接权限。网关要求独立转发凭证，外层 Nginx 主进程读取 root 专用 include，网关从自己的受限配置读取同一凭证。禁止将配置转储或凭证写入日志和工单。共享 UID 的其他进程可尝试连接 HTTP 网关，访问 FastCGI 和读取凭证应由实际宿主权限验证。这一方案保护本实例的接入链路，整台共享宿主的隔离仍取决于各运行身份和系统约束。
 
 外层 Nginx 用实际 `$remote_addr` 和 `$scheme` 覆盖内部元数据，网关仅接受通过代理凭证核对的 HTTPS 元数据。PHP 收到的 `REMOTE_ADDR` 用于原限流，其它客户端转发头和代理凭证由网关截断。Cookie、Origin、CSRF、请求 ID 和账号上下文继续经既有 API 验证。本机连接不能授予业务权限。若生产站点另有前置代理，先核对实际 `$remote_addr` 与可信源策略。发现所有请求被合并为代理地址时停止上线，交由 Met 与所有者确认可信代理配置。
 
@@ -33,7 +33,7 @@ FastCGI 目录为 `root:metpoker-gateway`、模式 `0750`，socket 属主为 `me
 
 - 实际 Ubuntu 版本和 64 位架构，宝塔 Nginx、PHP CLI 和 PHP-FPM 的实际版本、二进制路径、模块和配置路径。
 - Nginx worker 的实际有效 UID/GID，以及与隔离判断有关的 PHP 项目实际运行身份。以进程身份核对面板配置。
-- MetPoker 应用和网关的独立 UID/GID，核对私有目录、HTTP 及 FastCGI socket 的属主、模式和 ACL。以共享 `www` 身份验证其仅可访问 HTTP 网关，核对代理凭证的可读边界及运行 PHP 进程无法获得该凭证。
+- MetPoker 应用和网关的独立 UID、网关的私有附加组，核对私有目录、HTTP 及 FastCGI socket 的属主、模式和 ACL。以共享 `www` 身份验证其仅可访问 HTTP 网关，核对代理凭证的可读边界及运行 PHP 进程无法获得该凭证。
 - 已占用端口、MetPoker 两个 loopback 端口和 FPM socket 路径、实例文件系统的剩余空间、备份余量与宿主当前可用内存。
 - `metpoker.xhimier.com` 的 DNS 指向、站点证书域名、有效期和证书链，以及现有站点 TLS/ACME 配置归属。
 

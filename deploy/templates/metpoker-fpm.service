@@ -6,9 +6,9 @@ StartLimitBurst=3
 
 [Service]
 Type=exec
+Group=@GATEWAY_GROUP@
 RuntimeDirectory=metpoker-fpm
 RuntimeDirectoryMode=0750
-ExecStartPre=/usr/bin/chgrp @GATEWAY_GROUP@ /run/metpoker-fpm
 ExecStart=@FPM@ --nodaemonize --fpm-config @BASE@/config/fpm.conf
 KillSignal=SIGQUIT
 KillMode=mixed
