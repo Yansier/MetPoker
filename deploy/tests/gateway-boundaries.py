@@ -71,6 +71,7 @@ second = Browser('127.0.0.3')
 proof = second.bootstrap()
 assert second.request('/auth/login', 401, data=dummy, headers=proof)['error']['code'] == 'AUTH_INVALID_CREDENTIALS'
 guest = second.request('/guest-sessions', 201, data={'display_name': 'Gateway guest'}, headers=proof)
-assert guest['data']['guest']['player_id']
+profile = second.request('/guest-sessions/me', 200)
+assert profile['data']['player_id'] == guest['data']['guest']['guest_player_id']
 assert second.request('/admin/overview', 403)['error']['code'] == 'FORBIDDEN'
 print('Gateway preserves TLS cookies, Origin, CSRF, role checks and client IP quota across distinct TLS peers.')
