@@ -29,7 +29,12 @@ try {
   await page.goto(origin + '/login')
   await page.getByLabel('用户名').fill('ci_admin')
   await page.getByLabel('密码', { exact: true }).fill(process.env.METPOKER_QA_PASSWORD)
+  const login = page.waitForResponse(response => response.url() === origin + '/api/v1/auth/login'
+    && response.request().method() === 'POST')
   await page.getByRole('button', { name: '登录', exact: true }).last().click()
+  const receipt = await login
+  assert.equal(await receipt.request().headerValue('origin'), origin, 'Same-origin login must send its actual Origin')
+  assert.equal(receipt.status(), 200, 'HTTPS login HTTP status')
   await expect(page.getByRole('heading', { name: '游戏大厅' })).toBeVisible()
   await page.goto(origin + '/profile/account')
   await expect(page.getByRole('heading', { name: '账号资料' })).toBeVisible()

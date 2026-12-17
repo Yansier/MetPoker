@@ -429,68 +429,84 @@ test('旁观者同步设置和房主转移，U 完成强制改密后进入大厅
 test('2–9 人桌按真实座位显示，6 与 9 人满桌适配五种视口', async ({ browser }, testInfo) => {
   const owner = await guest(browser, '宽窄屏长昵称玩家与百万筹码桌布局验收')
   const id = await create(owner, 'practice', { max_seats: 2, action_observation_ms: 2000, big_blind: 10_000_000 })
-  for (let count = 2; count <= 9; ++count) {
-    if (count !== 2) await call(owner, endpoint(id), 'PATCH', { max_seats: count })
-    await expect(owner.locator('[data-seat-number]')).toHaveCount(count)
-    if (count !== 6 && count !== 9) continue
-    if (count === 6) await buy(owner, id, 1, 500_000_000)
-    for (let seat = count === 6 ? 2 : 7; seat <= count; ++seat) await addBot(owner, id, seat, 500_000_000)
-    await expect(owner.locator('.seat-card')).toHaveCount(count)
-    await expect(owner.locator('.seat-stack').first()).toHaveText('500,000,000')
-    for (const [width, height] of [[1440,900],[1280,720],[1024,768],[390,844],[360,800]]) {
-      await owner.setViewportSize({ width, height })
-      const layout = await owner.locator('.seat-card').evaluateAll(cards => ({
-        overflow: document.documentElement.scrollWidth > window.innerWidth,
-        overlap: cards.some((a, i) => cards.slice(i + 1).some(b => {
-          const x = a.getBoundingClientRect(), y = b.getBoundingClientRect()
-          return Math.min(x.right, y.right) - Math.max(x.left, y.left) > 2 && Math.min(x.bottom, y.bottom) - Math.max(x.top, y.top) > 2
-        })),
-      }))
-      expect(layout, count + ' seats at ' + width).toEqual({ overflow: false, overlap: false })
-      await expect(owner.getByRole('button', { name: '准备', exact: true })).toBeVisible()
-      if (count === 9 && (width === 1440 || width === 390)) {
-        await owner.screenshot({ path: testInfo.outputPath('table-' + width + '.png'), animations: 'disabled' })
+  let exited = false
+  try {
+    for (let count = 2; count <= 9; ++count) {
+      if (count !== 2) await call(owner, endpoint(id), 'PATCH', { max_seats: count })
+      await expect(owner.locator('[data-seat-number]')).toHaveCount(count)
+      if (count !== 6 && count !== 9) continue
+      if (count === 6) await buy(owner, id, 1, 500_000_000)
+      for (let seat = count === 6 ? 2 : 7; seat <= count; ++seat) await addBot(owner, id, seat, 500_000_000)
+      await expect(owner.locator('.seat-card')).toHaveCount(count)
+      await expect(owner.locator('.seat-stack').first()).toHaveText('500,000,000')
+      for (const [width, height] of [[1440,900],[1280,720],[1024,768],[390,844],[360,800]]) {
+        await owner.setViewportSize({ width, height })
+        await owner.evaluate(async () => {
+          await document.fonts.ready
+          await new Promise(requestAnimationFrame)
+          await new Promise(requestAnimationFrame)
+        })
+        const layout = await owner.locator('.seat-card').evaluateAll(cards => ({
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+          overlaps: cards.flatMap((card, index) => cards.slice(index + 1).flatMap(other => {
+            const a = card.getBoundingClientRect(), b = other.getBoundingClientRect()
+            const x = Math.min(a.right, b.right) - Math.max(a.left, b.left)
+            const y = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)
+            if (x <= 2 || y <= 2) return []
+            return [{ first: card.closest('[data-seat-number]')?.getAttribute('data-seat-number'),
+              second: other.closest('[data-seat-number]')?.getAttribute('data-seat-number'), x, y,
+              a: a.toJSON(), b: b.toJSON() }]
+          })),
+        }))
+        expect(layout, count + ' seats at ' + width).toEqual({ overflow: false, overlaps: [] })
+        await expect(owner.getByRole('button', { name: '准备', exact: true })).toBeVisible()
+        if (count === 9 && (width === 1440 || width === 390)) {
+          await owner.screenshot({ path: testInfo.outputPath('table-' + width + '.png'), animations: 'disabled' })
+        }
       }
     }
-  }
-  await ready(owner, id)
-  await expect.poll(async () => (await room(owner, id)).hand?.players?.length).toBe(9)
-  const own = (await call<{ player_id: string }>(owner, '/guest-sessions/me')).player_id
-  if ((await room(owner, id)).hand?.acting_player_id === own) {
-    await owner.getByRole('button', { name: /^跟注 / }).click()
-  }
-  await expect(owner.locator('.table-action-pop:visible')).toHaveCount(1)
-  await call(owner, endpoint(id) + '/pause', 'POST')
-  for (const [width, height] of [[1440,900],[1280,720],[1024,768],[390,844],[360,800]]) {
-    await owner.setViewportSize({ width, height })
-    await expect(owner.locator('.seat-holding .card-face')).toHaveCount(2)
-    const clipped = await owner.locator('.table-shell').evaluate(table => {
-      const bounds = table.getBoundingClientRect()
-      return [...table.querySelectorAll('.seat-holding .poker-card')].some(card => {
-        const box = card.getBoundingClientRect()
-        return box.left < bounds.left || box.top < bounds.top || box.right > bounds.right || box.bottom > bounds.bottom
+    await ready(owner, id)
+    await expect.poll(async () => (await room(owner, id)).hand?.players?.length).toBe(9)
+    const own = (await call<{ player_id: string }>(owner, '/guest-sessions/me')).player_id
+    if ((await room(owner, id)).hand?.acting_player_id === own) {
+      await owner.getByRole('button', { name: /^跟注 / }).click()
+    }
+    await expect(owner.locator('.table-action-pop:visible')).toHaveCount(1)
+    await call(owner, endpoint(id) + '/pause', 'POST')
+    for (const [width, height] of [[1440,900],[1280,720],[1024,768],[390,844],[360,800]]) {
+      await owner.setViewportSize({ width, height })
+      await expect(owner.locator('.seat-holding .card-face')).toHaveCount(2)
+      const clipped = await owner.locator('.table-shell').evaluate(table => {
+        const bounds = table.getBoundingClientRect()
+        return [...table.querySelectorAll('.seat-holding .poker-card')].some(card => {
+          const box = card.getBoundingClientRect()
+          return box.left < bounds.left || box.top < bounds.top || box.right > bounds.right || box.bottom > bounds.bottom
+        })
       })
-    })
-    expect(clipped, 'active cards at ' + width).toBe(false)
-    const badge = owner.locator('.table-action-center:visible')
-    await expect(badge).toHaveCount(1)
-    const placement = await badge.evaluate(node => {
-      const box = node.getBoundingClientRect()
-      const table = node.closest('.table-shell')!.getBoundingClientRect()
-      const overlap = [...document.querySelectorAll('.poker-card,.seat-card,.action-buttons button')].some(card => {
-        const bounds = card.getBoundingClientRect()
-        return Math.min(box.right, bounds.right) - Math.max(box.left, bounds.left) > 2
-          && Math.min(box.bottom, bounds.bottom) - Math.max(box.top, bounds.top) > 2
+      expect(clipped, 'active cards at ' + width).toBe(false)
+      const badge = owner.locator('.table-action-center:visible')
+      await expect(badge).toHaveCount(1)
+      const placement = await badge.evaluate(node => {
+        const box = node.getBoundingClientRect()
+        const table = node.closest('.table-shell')!.getBoundingClientRect()
+        const overlap = [...document.querySelectorAll('.poker-card,.seat-card,.action-buttons button')].some(card => {
+          const bounds = card.getBoundingClientRect()
+          return Math.min(box.right, bounds.right) - Math.max(box.left, bounds.left) > 2
+            && Math.min(box.bottom, bounds.bottom) - Math.max(box.top, bounds.top) > 2
+        })
+        return { inside: box.left >= table.left && box.right <= table.right && box.bottom <= table.bottom, overlap }
       })
-      return { inside: box.left >= table.left && box.right <= table.right && box.bottom <= table.bottom, overlap }
-    })
-    expect(placement, 'active action feedback at ' + width).toEqual({ inside: true, overlap: false })
+      expect(placement, 'active action feedback at ' + width).toEqual({ inside: true, overlap: false })
+    }
+    await call(owner, endpoint(id) + '/resume', 'POST')
+    await owner.getByRole('button', { name: '离开房间' }).click()
+    await expect(owner.getByRole('heading', { name: '游戏大厅' })).toBeVisible()
+    exited = true
+    expect(faults.get(owner)).toEqual([])
+  } finally {
+    if (!exited) await cleanup(owner, id).catch(() => {})
+    await owner.context().close()
   }
-  await call(owner, endpoint(id) + '/resume', 'POST')
-  await owner.getByRole('button', { name: '离开房间' }).click()
-  await expect(owner.getByRole('heading', { name: '游戏大厅' })).toBeVisible()
-  expect(faults.get(owner)).toEqual([])
-  await owner.context().close()
 })
 
 test('关闭旁观后，受邀玩家可先申请入座再获得牌桌视图', async ({ browser }) => {
@@ -743,6 +759,7 @@ test('3A.1 观察窗口、公开行动、净额与音效失败后的重连', asy
   await buy(peer, id, 2)
   await ready(owner, id)
   await ready(peer, id)
+  await expect.poll(async () => (await room(owner, id)).hand?.acting_player_id).toBeTruthy()
   const first = (await room(owner, id)).hand!
   const own = (await call<{ player_id: string }>(owner, '/guest-sessions/me')).player_id
   const [current, next] = first.acting_player_id === own ? [owner, peer] : [peer, owner]
