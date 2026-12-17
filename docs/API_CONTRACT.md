@@ -39,6 +39,8 @@ Phase 2A 要求修改请求使用 `X-CSRF-Token`、精确匹配允许的 Origin�
 
 `registration_open` 默认 `false`，控制省略 `invitation_code` 的请求，关闭时返回 `403 REGISTRATION_CLOSED`。两个开关状态都接受有效邀请。调用方未填写邀请码时 MUST 省略该字段。提供邀请码时 MUST 通过现有校验及原子消费，无效、到期、已使用或撤销的邀请返回 `422 INVALID_INVITATION`。
 
+注册的 `password` 和改密的 `new_password` MUST 至少包含 6 个 Unicode 码点，最多 72 个 UTF-8 字节，禁止 NUL，无字符组合要求。无效的新密码返回 `400 INVALID_PASSWORD`。登录、重新认证及验证 `current_password` 继续接受有效的既有账号密码，包括符合旧规则且少于 6 个字符的密码。
+
 登录失败统一 `AUTH_INVALID_CREDENTIALS`。重置或禁用递增授权代际并撤销旧 HTTP 会话。重复重置撤销旧凭证和旧 U 授权。凭证兑换和成功改密分别只能提交一次。U 仅可查自身认证状态、改密和登出。WS 断连与当前手安全收尾由 Phase 2B 接入。
 
 游客签发在写事务内重新检查当前会话，命中既有成功记录的重试也执行该检查。已有有效 P 时拒绝创建和重放，不发送 `Set-Cookie`。U 仍返回 `403 PASSWORD_CHANGE_REQUIRED`。
@@ -150,6 +152,7 @@ POST /api/v1/admin/wallet-adjustments
 | HTTP | 代码示例 | 含义 |
 |---:|---|---|
 | 400 | `VALIDATION_ERROR` | 格式/范围错误 |
+| 400 | `INVALID_PASSWORD` | 新账号密码不满足字符数、字节数或有效文本要求 |
 | 401 | `AUTH_REQUIRED`, `AUTH_INVALID_CREDENTIALS` | 未认证/登录失败 |
 | 403 | `FORBIDDEN`, `ACCOUNT_DISABLED`, `PASSWORD_CHANGE_REQUIRED` | 身份有效但无权 |
 | 403 | `REAUTHENTICATION_REQUIRED` | 管理员需要重新验证密码 |

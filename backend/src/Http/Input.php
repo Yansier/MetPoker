@@ -24,10 +24,10 @@ final class Input
         return $value;
     }
 
-    public static function password(mixed $value): string
+    public static function password(#[\SensitiveParameter] mixed $value, bool $isNew = false): string
     {
         if (!is_string($value) || $value === '' || strlen($value) > 1_024 || str_contains($value, "\0")) {
-            throw new ApplicationError('VALIDATION_ERROR');
+            throw new ApplicationError($isNew ? 'INVALID_PASSWORD' : 'VALIDATION_ERROR');
         }
         return $value;
     }

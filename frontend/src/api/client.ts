@@ -1,3 +1,5 @@
+import { newPasswordMessage } from '../utils/password'
+
 export class ApiError extends Error {
   constructor(public code: string, public status = 0, public unknownResult = false) {
     super(code)
@@ -7,6 +9,7 @@ export class ApiError extends Error {
 const errors: Record<string, string> = {
   AUTH_REQUIRED: '会话已失效，请重新登录或进入。',
   AUTH_INVALID_CREDENTIALS: '用户名或密码有误。',
+  INVALID_PASSWORD: newPasswordMessage,
   REAUTHENTICATION_REQUIRED: '管理员近期验证已过期，请重新验证密码。',
   PASSWORD_CHANGE_REQUIRED: '请先完成密码修改。',
   FORBIDDEN: '当前身份无权执行此操作。加入房间时请核对密码和旁观权限。',

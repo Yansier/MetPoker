@@ -8,6 +8,7 @@ import { announceSessionChange } from '../../stores/sessionEvents'
 import { useAction, usePage, useResource } from '../../utils/workspace'
 import { chips } from '../../utils/poker'
 import { signedChips } from '../../utils/handRecords'
+import { isValidNewPassword, newPasswordMessage } from '../../utils/password'
 import ActionConfirm from './ActionConfirm.vue'
 import ActionNotice from './ActionNotice.vue'
 import LedgerList from './LedgerList.vue'
@@ -28,15 +29,23 @@ const action = useAction()
 const nickname = ref('')
 const currentPassword = ref('')
 const newPassword = ref('')
+const editingPassword = ref(false)
 const revoke = ref<Session>()
 watch(profile.value, value => { if (value) nickname.value = value.display_name })
 async function rename() {
+  editingPassword.value = false
   const result = await action.run<Profile>(write('PATCH', '/players/me', { display_name: nickname.value.trim() }), '昵称已保存。')
   if (!result) return
   if (identity.current.kind === 'player' && identity.current.id === props.playerId) identity.current.name = result.display_name
   await profile.refresh()
 }
 async function changePassword() {
+  editingPassword.value = true
+  if (!isValidNewPassword(newPassword.value)) {
+    action.failed.value = true
+    action.notice.value = newPasswordMessage
+    return
+  }
   const spec = write('POST', '/auth/change-password', { current_password: currentPassword.value, new_password: newPassword.value })
   currentPassword.value = ''
   newPassword.value = ''
@@ -46,6 +55,7 @@ async function revokeSession() {
   const session = revoke.value
   revoke.value = undefined
   if (!session) return
+  editingPassword.value = false
   if (await action.run(write('DELETE', '/auth/sessions/' + resourceId(session.id)), '会话已撤销。')) {
     if (session.current) {
       identity.expire()
@@ -111,15 +121,16 @@ async function revokeSession() {
           <label>昵称<input v-model.trim="nickname" required maxlength="32" autocomplete="nickname"></label>
           <button class="btn btn-primary" :disabled="action.busy.value">保存昵称</button>
         </form>
-        <ActionNotice :text="action.notice.value" :failed="action.failed.value" />
+        <ActionNotice v-if="!editingPassword" :text="action.notice.value" :failed="action.failed.value" />
       </section>
       <section class="panel form-stack">
         <h2>修改密码</h2>
         <form class="form-stack workspace-form" @submit.prevent="changePassword">
           <label>当前密码<input v-model="currentPassword" type="password" autocomplete="current-password" required></label>
-          <label>新密码<input v-model="newPassword" type="password" autocomplete="new-password" required minlength="12"></label>
+          <label>新密码<input v-model="newPassword" type="password" autocomplete="new-password"></label>
           <button class="btn btn-primary" :disabled="action.busy.value">保存新密码</button>
         </form>
+        <ActionNotice v-if="editingPassword" :text="action.notice.value" :failed="action.failed.value" />
       </section>
       <section class="panel form-stack">
         <h2>我的会话</h2>

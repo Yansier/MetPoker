@@ -118,7 +118,7 @@ final class AuthService
             || $account['status'] !== 'active' || $account['must_change_password'] !== 0) {
             throw self::invalidCredentials();
         }
-        $replacement = $this->security->needsRehash($account['password_hash']) ? $this->security->passwordHash($password) : null;
+        $replacement = $this->security->rehashVerifiedPassword($password, $account['password_hash']);
         return fn (): array => $this->store->write(function () use ($account, $replacement, $current): array {
             $fresh = $this->store->one(IdentityRows::ACCOUNT_SELECT . ' WHERE a.id = ?', [$account['account_id']]);
             if (!self::unchangedCredential($account, $fresh) || $fresh['must_change_password'] !== 0) {
@@ -142,7 +142,7 @@ final class AuthService
         if (!$this->security->passwordMatches($password, $before['password_hash'])) {
             throw self::invalidCredentials();
         }
-        $rehash = $this->security->needsRehash($before['password_hash']) ? $this->security->passwordHash($password) : null;
+        $rehash = $this->security->rehashVerifiedPassword($password, $before['password_hash']);
         return fn (): array => $this->store->write(function () use ($principal, $before, $rehash): array {
             $now = $this->clock->now();
             $fresh = IdentityRows::requireSession($this->store, $principal, $now);

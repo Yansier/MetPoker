@@ -55,7 +55,9 @@ Set-Location ..
 
 系统默认关闭无邀请码公开注册。注册表单支持留空并省略邀请码字段。关闭公开注册时，持有效邀请码仍可注册。
 
-本地试玩使用已有的管理员凭证。在本机以 `./scripts/dev-start.ps1 -ShowAdmin` 读取。[Phase 3B.1 报告](reviews/PHASE_3B_1_REPORT.md)
+注册、档案改密及兑换重置凭证后的设密使用同一前端校验。新密码至少 6 个 Unicode 码点，最多 72 个 UTF-8 字节，禁止 NUL。浏览器与服务端显示相同的中文规则提示。登录、当前密码及管理员近期验证沿用既有凭证。[Phase 3B.2 报告](reviews/PHASE_3B_2_REPORT.md)
+
+本地试玩继续使用管理员当前密码。`./scripts/dev-start.ps1 -ShowAdmin` 读取初始化时保存的凭证，用户自行修改后的密码由用户持有。[Phase 3B.1 报告](reviews/PHASE_3B_1_REPORT.md)
 
 ## 验证
 

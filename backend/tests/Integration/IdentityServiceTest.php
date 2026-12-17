@@ -274,6 +274,27 @@ final class IdentityServiceTest extends TestCase
         self::assertSame(1, $this->rowCount('ledger_transactions'));
     }
 
+    public function testLegacyMultibytePasswordCanStillLogInReauthenticateAndRehash(): void
+    {
+        $admin = $this->admin();
+        $password = str_repeat('密', 4); // Four code points, accepted by the original 12-byte minimum.
+        $legacy = password_hash($password, PASSWORD_BCRYPT, ['cost' => 4]);
+        $this->store->execute('UPDATE accounts SET password_hash=? WHERE id=?', [$legacy, $admin->accountId]);
+        $login = $this->fixture->auth->prepareLogin('root_admin', $password)();
+        $replacement = $this->store->one('SELECT password_hash FROM accounts WHERE id=?', [$admin->accountId])['password_hash'];
+        self::assertNotSame($legacy, $replacement);
+        self::assertTrue(password_verify($password, $replacement));
+
+        $this->store->execute('UPDATE accounts SET password_hash=? WHERE id=?', [$legacy, $admin->accountId]);
+        $prior = $this->fixture->auth->principal($login['token']);
+        $fresh = $this->fixture->auth->prepareReauthenticate($prior, $password)();
+        self::assertNull($this->fixture->auth->principal($login['token']));
+        $this->fixture->auth->assertAdmin($this->fixture->auth->principal($fresh['token']));
+        $replacement = $this->store->one('SELECT password_hash FROM accounts WHERE id=?', [$admin->accountId])['password_hash'];
+        self::assertNotSame($legacy, $replacement);
+        self::assertTrue(password_verify($password, $replacement));
+    }
+
     public function testTwoIndependentProcessesRaceForTheSameInvitation(): void
     {
         $invite = $this->fixture->identity->issueInvitation($this->admin());
@@ -345,31 +366,43 @@ final class IdentityServiceTest extends TestCase
     {
         $key = random_bytes(32);
         $services = new Services($this->store, $key);
-        $previous = self::password('before-cli-recovery');
-        $this->assertNotEmpty($services->identity->bootstrapAdmin('cli_admin', 'CLI admin', $previous)['account_id']);
-        $priorSession = $services->auth->prepareLogin('cli_admin', $previous)();
+        $previous = bin2hex(random_bytes(3));
         $keyFile = tempnam(sys_get_temp_dir(), 'metpoker-cli-test-key-');
         self::assertIsString($keyFile);
         try {
             self::assertSame(64, file_put_contents($keyFile, bin2hex($key)));
             chmod($keyFile, 0600);
-            $process = proc_open(
-                [PHP_BINARY, dirname(__DIR__, 2) . '/bin/metpoker.php', 'admin:recover', 'cli_admin', 'Fixture recovery'],
-                [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']],
-                $pipes,
-                env_vars: [...getenv(), 'METPOKER_DB' => $this->path, 'METPOKER_KEY_FILE' => $keyFile, 'METPOKER_KEY_ID' => 'fixture'],
-                options: ['bypass_shell' => true],
-            );
-            self::assertIsResource($process);
-            try {
-                $output = stream_get_contents($pipes[1]);
-                $errors = stream_get_contents($pipes[2]);
-            } finally {
-                foreach ($pipes as $pipe) {
-                    fclose($pipe);
+            $command = function (array $args, #[\SensitiveParameter] string $input = '') use ($keyFile): array {
+                $process = proc_open(
+                    [PHP_BINARY, dirname(__DIR__, 2) . '/bin/metpoker.php', ...$args],
+                    [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']],
+                    $pipes,
+                    env_vars: [...getenv(), 'METPOKER_DB' => $this->path, 'METPOKER_KEY_FILE' => $keyFile, 'METPOKER_KEY_ID' => 'fixture'],
+                    options: ['bypass_shell' => true],
+                );
+                self::assertIsResource($process);
+                fwrite($pipes[0], $input);
+                fclose($pipes[0]);
+                try {
+                    $output = stream_get_contents($pipes[1]);
+                    $errors = stream_get_contents($pipes[2]);
+                } finally {
+                    fclose($pipes[1]);
+                    fclose($pipes[2]);
+                    $exit = proc_close($process);
                 }
-                $exit = proc_close($process);
-            }
+                return [$exit, $output, $errors];
+            };
+            $create = ['admin:create', 'cli_admin', 'CLI admin'];
+            [$exit, , $errors] = $command($create, str_repeat('密', 5) . PHP_EOL);
+            self::assertSame(1, $exit);
+            self::assertSame('INVALID_PASSWORD', trim($errors));
+            self::assertSame(0, $this->rowCount('accounts'));
+            [$exit, $output, $errors] = $command($create, $previous . PHP_EOL);
+            self::assertSame(0, $exit, (string) $errors);
+            self::assertTrue(json_decode($output, true, 16, JSON_THROW_ON_ERROR)['created']);
+            $priorSession = $services->auth->prepareLogin('cli_admin', $previous)();
+            [$exit, $output, $errors] = $command(['admin:recover', 'cli_admin', 'Fixture recovery']);
             self::assertSame(0, $exit, (string) $errors);
             $result = json_decode($output, true, 16, JSON_THROW_ON_ERROR);
             self::assertIsString($result['reset_credential']);
@@ -377,12 +410,15 @@ final class IdentityServiceTest extends TestCase
             $receipt = $services->auth->exchangeReset($result['reset_credential']);
             $limited = $services->auth->principal($receipt['token']);
             self::assertSame('restricted', $limited?->kind);
-            $replacement = self::password('after-cli-recovery');
+            $replacement = str_repeat('新', 6);
+            $this->assertError('INVALID_PASSWORD', fn () => $services->auth->prepareChangePassword($limited, null, str_repeat('新', 5)));
             $services->auth->prepareChangePassword($limited, null, $replacement)();
             $fresh = $services->auth->prepareLogin('cli_admin', $replacement)();
             $operator = $services->auth->principal($fresh['token']);
             self::assertSame('authenticated', $operator?->kind);
             $services->auth->assertAdmin($operator);
+            $refreshed = $services->auth->prepareReauthenticate($operator, $replacement)();
+            $services->auth->assertAdmin($services->auth->principal($refreshed['token']));
         } finally {
             unlink($keyFile);
         }

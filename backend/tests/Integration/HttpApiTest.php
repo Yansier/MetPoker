@@ -552,6 +552,41 @@ final class HttpApiTest extends TestCase
         return [$jar, $password, $account];
     }
 
+    public function testPasswordPolicyAppliesToNewPasswordsAndKeepsLoginAndSessionRotation(): void
+    {
+        [$admin] = $this->admin();
+        $invitation = $this->data($this->request($admin, 'POST', '/admin/invitations'))['invitation_code'];
+        $jar = [];
+        $this->request($jar, 'GET', '/auth/csrf');
+        $fields = ['username' => 'six_chars', 'display_name' => 'Six chars', 'invitation_code' => $invitation];
+        $message = '新密码须至少包含 6 个字符，最多 72 个 UTF-8 字节，且不能包含空字符（NUL）。';
+        foreach (['', str_repeat('界', 5), str_repeat('界', 24) . 'a', "abcdef\0"] as $invalid) {
+            $response = $this->request($jar, 'POST', '/registrations', $fields + ['password' => $invalid]);
+            self::assertSame(400, $response->status);
+            $this->assertCode('INVALID_PASSWORD', $response);
+            self::assertSame($message, $response->payload['error']['message']);
+        }
+        $previous = 'abcdef';
+        self::assertSame(201, $this->request($jar, 'POST', '/registrations', $fields + ['password' => $previous])->status);
+        $login = ['username' => $fields['username'], 'password' => $previous];
+        self::assertSame(200, $this->request($jar, 'POST', '/auth/login', $login)->status);
+        $stale = $jar;
+        $invalidChange = $this->request($jar, 'POST', '/auth/change-password', [
+            'current_password' => $previous, 'new_password' => str_repeat('🂡', 5),
+        ]);
+        $this->assertCode('INVALID_PASSWORD', $invalidChange);
+        self::assertSame($message, $invalidChange->payload['error']['message']);
+        $replacement = str_repeat('🂡', 6);
+        self::assertSame(200, $this->request($jar, 'POST', '/auth/change-password', [
+            'current_password' => $previous, 'new_password' => $replacement,
+        ])->status);
+        self::assertSame(401, $this->request($stale, 'GET', '/players/me')->status);
+        $this->assertCode('AUTH_INVALID_CREDENTIALS', $this->request($jar, 'POST', '/auth/login', $login));
+        self::assertSame(200, $this->request($jar, 'POST', '/auth/login', [
+            'username' => $fields['username'], 'password' => $replacement,
+        ])->status);
+    }
+
     private static function password(): string
     {
         return bin2hex(random_bytes(16));

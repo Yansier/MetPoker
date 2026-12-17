@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, errorLabel, write } from '../api/client'
+import { api, ApiError, errorLabel, write } from '../api/client'
 import { playable, useIdentity } from '../stores/identity'
 import { announceSessionChange } from '../stores/sessionEvents'
 import PokerCard from '../components/poker/PokerCard.vue'
+import { isValidNewPassword } from '../utils/password'
 
 const identity = useIdentity()
 const route = useRoute()
@@ -15,6 +16,7 @@ const busy = ref(false)
 const notice = ref('')
 const error = ref(false)
 const restricted = computed(() => identity.current.kind === 'restricted')
+const settingPassword = computed(() => restricted.value || tab.value === 'register')
 watch(tab, () => { notice.value = ''; form.value.password = ''; form.value.credential = '' }, { flush: 'sync' })
 const headings = { login: '登录', register: '注册账号', guest: '以游客进入', reset: '兑换重置凭证' }
 
@@ -24,6 +26,7 @@ async function enter() {
   error.value = false
   try {
     const { username, password, nickname, invite, credential } = form.value
+    if (settingPassword.value && !isValidNewPassword(password)) throw new ApiError('INVALID_PASSWORD', 400)
     if (restricted.value) {
       await api(write('POST', '/auth/change-password', { new_password: password }))
     } else if (tab.value === 'register') {
@@ -87,7 +90,7 @@ async function enter() {
         <label v-if="!restricted && ['guest','register'].includes(tab)">昵称<input v-model.trim="form.nickname" name="nickname" required maxlength="32" autocomplete="nickname"></label>
         <label v-if="!restricted && tab === 'register'">邀请码（公开注册时可留空）<input v-model.trim="form.invite" name="invite" autocomplete="off"></label>
         <label v-if="!restricted && tab === 'reset'">一次性重置凭证<input v-model.trim="form.credential" name="reset-credential" type="password" required autocomplete="off"></label>
-        <label v-if="restricted || ['login','register'].includes(tab)">{{ restricted ? '新密码' : '密码' }}<input v-model="form.password" name="password" type="password" required :minlength="restricted || tab === 'register' ? 12 : undefined" :autocomplete="restricted || tab === 'register' ? 'new-password' : 'current-password'"></label>
+        <label v-if="settingPassword || tab === 'login'">{{ restricted ? '新密码' : '密码' }}<input v-model="form.password" name="password" type="password" :required="!settingPassword" :autocomplete="settingPassword ? 'new-password' : 'current-password'"></label>
         <p v-if="notice" class="notice" :class="{ error }" :role="error ? 'alert' : 'status'">{{ notice }}</p>
         <button class="btn btn-primary" :disabled="busy">{{ busy ? '处理中…' : restricted ? '保存新密码' : headings[tab] }}</button>
       </form>

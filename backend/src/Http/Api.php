@@ -235,6 +235,7 @@ final class Api
             'VALIDATION_ERROR', 'BAD_REQUEST' => '请求参数不正确。',
             'AUTH_REQUIRED' => '请先登录。',
             'AUTH_INVALID_CREDENTIALS' => '用户名或密码不正确。',
+            'INVALID_PASSWORD' => '新密码须至少包含 6 个字符，最多 72 个 UTF-8 字节，且不能包含空字符（NUL）。',
             'FORBIDDEN', 'ORIGIN_NOT_ALLOWED', 'CSRF_INVALID' => '请求未获授权。',
             'PASSWORD_CHANGE_REQUIRED' => '需要先更新密码。',
             'REAUTHENTICATION_REQUIRED' => '请重新验证密码。',

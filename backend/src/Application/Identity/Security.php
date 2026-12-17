@@ -8,6 +8,9 @@ use MetPoker\Application\ApplicationError;
 
 final class Security
 {
+    private const MINIMUM_PASSWORD_CHARACTERS = 6;
+    private const MAXIMUM_PASSWORD_BYTES = 72;
+
     private readonly string $algorithm;
 
     public function __construct(
@@ -46,7 +49,7 @@ final class Security
 
     public function passwordHash(#[\SensitiveParameter] string $password): string
     {
-        if (!$this->acceptablePassword($password)) {
+        if (!$this->acceptableCredential($password) || mb_strlen($password, 'UTF-8') < self::MINIMUM_PASSWORD_CHARACTERS) {
             throw new ApplicationError('INVALID_PASSWORD', 400);
         }
         return password_hash($password, $this->algorithm);
@@ -56,7 +59,7 @@ final class Security
         #[\SensitiveParameter] string $password,
         #[\SensitiveParameter] ?string $storedHash,
     ): bool {
-        if (!$this->acceptablePassword($password)) {
+        if (!$this->acceptableCredential($password)) {
             return false;
         }
         if ($storedHash === null) {
@@ -67,15 +70,19 @@ final class Security
         return password_verify($password, $storedHash);
     }
 
-    public function needsRehash(#[\SensitiveParameter] string $storedHash): bool
-    {
-        return password_needs_rehash($storedHash, $this->algorithm);
+    /** Rehashes a credential after verification without applying the rules for choosing a new password. */
+    public function rehashVerifiedPassword(
+        #[\SensitiveParameter] string $password,
+        #[\SensitiveParameter] string $storedHash,
+    ): ?string {
+        return password_needs_rehash($storedHash, $this->algorithm) ? password_hash($password, $this->algorithm) : null;
     }
 
-    private function acceptablePassword(#[\SensitiveParameter] string $password): bool
+    private function acceptableCredential(#[\SensitiveParameter] string $password): bool
     {
-        // This upper bound remains safe when the platform only provides bcrypt.
-        return strlen($password) >= 12 && strlen($password) <= 72
+        // All previously accepted credentials and all valid new passwords fit these byte bounds.
+        $bytes = strlen($password);
+        return $bytes >= self::MINIMUM_PASSWORD_CHARACTERS && $bytes <= self::MAXIMUM_PASSWORD_BYTES
             && !str_contains($password, "\0") && preg_match('//u', $password) === 1;
     }
 }
