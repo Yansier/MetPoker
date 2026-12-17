@@ -21,7 +21,7 @@
 
 FPM 复用已有匹配主次版本的二进制启动独立 master，使用专用 PHP 池，3 个按需子进程、128 MiB PHP 单请求上限，服务 cgroup 上限 768 MiB。权威服务保留一个 game worker，服务 cgroup 上限 320 MiB。FPM socket 仅允许 Nginx worker 用户连接，两个 TCP 端口只绑定 IPv4 loopback。应用使用专用 nologin 用户。共用 Nginx worker UID 的代码需要由宿主使用自身进程隔离能力约束。[PHP-FPM 配置](https://www.php.net/manual/en/install.fpm.configuration.php)
 
-安装预检要求至少 768 MiB 可用内存和 1 GiB 实例文件系统剩余空间。备份另按 SQLite 主文件与伴随文件大小检查临时空间。更新时 MetPoker 暂停接入，其他站点不随实例服务重启。安装创建专用应用用户和固定名称的四个 systemd 配置，新配置写入实例目录。`daemon-reload` 重读 systemd 定义，宝塔人工平滑重载共享 Nginx。应用 Nginx 日志按 `metpoker-nginx` 标签进入宿主日志，站点访问日志默认关闭。部署前在宿主预检其现行 journal 磁盘上限。
+安装预检要求至少 768 MiB 可用内存和 1 GiB 实例文件系统剩余空间。备份另按 SQLite 主文件与伴随文件大小检查临时空间。更新时 MetPoker 暂停接入，其他站点不随实例服务重启。安装创建专用应用用户和固定名称的四个 systemd 配置，新配置写入实例目录。`daemon-reload` 重读 systemd 定义，宝塔人工平滑重载共享 Nginx。应用 Nginx 日志按 `metpoker_nginx` 标签进入宿主日志，站点访问日志默认关闭。部署前在宿主预检其现行 journal 磁盘上限。
 
 ## 更新与异常恢复
 
