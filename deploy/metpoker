@@ -571,8 +571,8 @@ class Instance:
         self.maintenance.touch(mode=0o644, exist_ok=True)
         try:
             self.start()
-            systemctl('enable', AUTHORITY, FPM)
-            systemctl('enable', '--now', TIMER)
+            systemctl('enable', self.config / AUTHORITY, self.config / FPM)
+            systemctl('enable', '--now', self.config / TIMER)
         except Exception:
             systemctl('stop', AUTHORITY, FPM, TIMER, ok=False)
             systemctl('disable', AUTHORITY, FPM, TIMER, ok=False)

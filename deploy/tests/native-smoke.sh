@@ -178,9 +178,23 @@ run restart
 test "$before" = "$(fingerprint)"
 
 run backup-policy --at 03:40 --retention 7
-run backup
-backup=$(sudo find "$base/backups" -maxdepth 1 -type f -name '*.mpbk' | sort | tail -1)
+issued=$(run backup)
+printf '%s\n' "$issued"
+backup=${issued##* }
+sudo test -f "$backup"
 run restore "$backup"
+restored=$(sudo find "$base/data" -maxdepth 1 -type f -name 'restored-*.sqlite' -print -quit)
+sudo python3 - "$base/data/metpoker.sqlite" "$restored" <<'PY'
+import sqlite3, sys
+with sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True) as live, \
+        sqlite3.connect('file:' + sys.argv[2] + '?mode=ro', uri=True) as restored:
+    for table in ('wallets', 'table_escrows', 'hands', 'hand_settlements', 'ledger_transactions', 'player_stats'):
+        query = 'SELECT * FROM ' + table + ' ORDER BY 1'
+        assert restored.execute(query).fetchall() == live.execute(query).fetchall(), table
+    accounts = 'SELECT username,password_hash,role FROM accounts ORDER BY id'
+    assert restored.execute(accounts).fetchall() == live.execute(accounts).fetchall()
+    assert restored.execute('SELECT count(*) FROM sessions WHERE revoked_at IS NULL').fetchone()[0] == 0
+PY
 run restore "$backup" --activate RESTORE
 run doctor --web --ca-file "$directory/ca.crt"
 test "$key_before" = "$(sudo sha256sum "$base/data/app.key")"
