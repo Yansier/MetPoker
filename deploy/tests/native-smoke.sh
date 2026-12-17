@@ -9,17 +9,18 @@ parent=$(sudo mktemp -d /var/lib/metpoker-4a-test.XXXXXXXX)
 sudo chmod 755 "$parent"
 base="$parent/instance"
 operator="$root/deploy/metpoker"
+python=${METPOKER_TEST_PYTHON:-/usr/bin/python3}
 domain=metpoker.test
 password=$(openssl rand -hex 16)
 digest=$(sha256sum "$package" | cut -d ' ' -f1)
 php=$(command -v php)
 fpm=${METPOKER_TEST_FPM:-/usr/sbin/php-fpm8.2}
 nginx=${METPOKER_TEST_NGINX:-/usr/sbin/nginx}
-run() { sudo python3 "$operator" --base "$base" "$@"; }
+run() { sudo "$python" "$operator" --base "$base" "$@"; }
 cleanup() {
   result=$?
   if (( result != 0 )); then
-    sudo journalctl --no-pager -n 70 -u metpoker-authority.service -u metpoker-fpm.service || true
+    sudo journalctl --no-pager -n 70 -u metpoker-authority.service -u metpoker-gateway.service -u metpoker-fpm.service || true
     sudo journalctl --no-pager -n 25 -t metpoker_nginx || true
     sudo tail -20 "$directory/nginx.error.log" 2>/dev/null || true
   fi
@@ -28,31 +29,36 @@ cleanup() {
     sudo systemctl stop metpoker-backup.timer || true
   fi
   if sudo test -f "$directory/nginx.pid"; then sudo "$nginx" -p "$directory" -c "$directory/nginx.conf" -s quit || true; fi
+  if sudo test -f "$parent/neighbor/fpm.pid"; then sudo kill -QUIT "$(sudo cat "$parent/neighbor/fpm.pid")" || true; fi
 }
 trap cleanup EXIT
 
 resources() {
   printf '=== Systemd resource observation %s ===\n' "$1"
-  sudo systemctl show metpoker-authority.service metpoker-fpm.service \
+  sudo systemctl show metpoker-authority.service metpoker-gateway.service metpoker-fpm.service \
     --property=Id,CPUUsageNSec,MemoryCurrent,MemoryPeak,MemoryHigh,MemoryMax,TasksCurrent,MainPID
   sudo du -sk "$base/data" "$base/logs" "$base/backups" "$base/releases"
   df -k "$base" | tail -1
 }
 
+if ! getent passwd www >/dev/null; then
+  sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin www
+fi
+"$python" -c 'import sqlite3, sys; print("Host Python", sys.version.split()[0], "SQLite", sqlite3.sqlite_version)'
 sudo mkdir "$parent/occupied"
 sudo touch "$parent/occupied/foreign-file"
-if sudo python3 "$operator" --base "$parent/occupied" install "$package" --sha256 "$digest" \
-    --domain "$domain" --nginx-user www-data --php "$php" --fpm "$fpm"; then
+if sudo "$python" "$operator" --base "$parent/occupied" install "$package" --sha256 "$digest" \
+    --domain "$domain" --nginx-user www --php "$php" --fpm "$fpm" --nginx "$nginx"; then
   echo 'Existing foreign directory was accepted'; exit 1
 fi
 sudo test -f "$parent/occupied/foreign-file"
 if run install "$package" --sha256 "$(printf '0%.0s' {1..64})" --domain "$domain"; then
   echo 'Wrong checksum was accepted'; exit 1
 fi
-if run install "$package" --sha256 "$digest" --domain 'https://bad.test' --nginx-user www-data; then
+if run install "$package" --sha256 "$digest" --domain 'https://bad.test' --nginx-user www; then
   echo 'Wrong domain was accepted'; exit 1
 fi
-args=(install "$package" --sha256 "$digest" --domain "$domain" --nginx-user www-data --php "$php" --fpm "$fpm" --admin ci_admin --nickname 'QA operator' --password-stdin)
+args=(install "$package" --sha256 "$digest" --domain "$domain" --nginx-user www --php "$php" --fpm "$fpm" --nginx "$nginx" --admin ci_admin --nickname 'QA operator' --password-stdin)
 python3 -m http.server --bind 127.0.0.1 18790 >"$directory/conflict.log" 2>&1 &
 conflict=$!
 for ((i=0; i<30; ++i)); do ss -Hltn 'sport = :18790' | grep -q LISTEN && break; sleep 0.1; done
@@ -65,6 +71,7 @@ test ! -e "$base"
 
 printf '%s\n' "$password" | run "${args[@]}"
 run status
+sudo systemctl is-enabled metpoker-gateway.service
 resources post-install
 fingerprint() {
   sudo python3 - "$base/data/metpoker.sqlite" <<'PY'
@@ -78,9 +85,13 @@ PY
 }
 before=$(fingerprint)
 key_before=$(sudo sha256sum "$base/data/app.key")
+proxy_before=$(sudo sha256sum "$base/config/gateway-token")
+gateway_before=$(sudo systemctl show --property=MainPID --value metpoker-gateway.service)
 run "${args[@]}" </dev/null
 test "$before" = "$(fingerprint)"
 test "$key_before" = "$(sudo sha256sum "$base/data/app.key")"
+test "$proxy_before" = "$(sudo sha256sum "$base/config/gateway-token")"
+test "$gateway_before" = "$(sudo systemctl show --property=MainPID --value metpoker-gateway.service)"
 echo 'Fresh and repeated installation preserve the initial key, accounts and issuance.'
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=MetPoker QA CA' \
@@ -90,14 +101,39 @@ openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$domain" \
 printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$domain" > "$directory/site.ext"
 openssl x509 -req -in "$directory/site.csr" -CA "$directory/ca.crt" -CAkey "$directory/ca.key" -CAcreateserial \
     -out "$directory/site.crt" -days 1 -extfile "$directory/site.ext" >/dev/null 2>&1
+sudo mkdir -m 755 "$parent/neighbor"
+sudo install -m 644 "$root/deploy/tests/neighbor.php" "$parent/neighbor/index.php"
+sudo tee "$parent/neighbor/fpm.conf" >/dev/null <<EOF
+[global]
+pid = $parent/neighbor/fpm.pid
+error_log = $parent/neighbor/fpm.log
+[neighbor]
+user = www
+group = $(id -gn www)
+listen = $parent/neighbor/fpm.sock
+listen.owner = www
+listen.mode = 0600
+pm = ondemand
+pm.max_children = 1
+EOF
+sudo "$fpm" --daemonize --fpm-config "$parent/neighbor/fpm.conf"
 cat > "$directory/nginx.conf" <<EOF
-user www-data;
+user www $(id -gn www);
 worker_processes 1;
 pid $directory/nginx.pid;
 error_log $directory/nginx.error.log warn;
 events { worker_connections 256; }
 http {
     include /etc/nginx/mime.types;
+    server {
+        listen 127.0.0.1:18800;
+        location = / {
+            fastcgi_pass unix:$parent/neighbor/fpm.sock;
+            fastcgi_param SCRIPT_FILENAME $parent/neighbor/index.php;
+            fastcgi_param REQUEST_METHOD GET;
+            fastcgi_param REDIRECT_STATUS 200;
+        }
+    }
     server {
         listen 127.0.0.1:443 ssl;
         server_name $domain;
@@ -110,6 +146,22 @@ EOF
 sudo "$nginx" -t -p "$directory" -c "$directory/nginx.conf"
 sudo "$nginx" -p "$directory" -c "$directory/nginx.conf"
 run doctor --web --ca-file "$directory/ca.crt"
+neighbor() {
+  curl --fail --silent --show-error http://127.0.0.1:18800/ | "$python" -c '
+import json, sys
+result = json.load(sys.stdin)
+assert result == {"uid": int(sys.argv[1]), "fpm_blocked": True, "gateway": sys.argv[2]}, result
+' "$(id -u www)" "${1:-denied}"
+}
+neighbor
+test "$(sudo stat -c '%U:%a' /run/metpoker-fpm/http.sock)" = metpoker-gateway:600
+test "$(sudo stat -c '%U:%G:%a' /run/metpoker-fpm)" = root:metpoker-gateway:750
+test "$(ps -o euser:32= -p "$gateway_before" | xargs)" = metpoker-gateway
+test "$(ps -o euid= --ppid "$(cat "$directory/nginx.pid")" | xargs)" = "$(id -u www)"
+sudo -u www test ! -r "$base/config/gateway-proxy.conf"
+sudo -u www test ! -r "$base/gateway/nginx.conf"
+"$python" "$root/deploy/tests/gateway-boundaries.py" "$directory/ca.crt"
+echo 'Shared www PHP-FPM and edge workers retain HTTP and cannot directly reach MetPoker FastCGI or read proxy credentials.'
 for path in /.env /index.php /backend/public/index.php /database/migrations /data/metpoker.sqlite /app.key; do
   status=$(curl --silent --show-error --cacert "$directory/ca.crt" --resolve "$domain:443:127.0.0.1" \
     --output "$directory/path-response" --write-out '%{http_code}' "https://$domain$path")
@@ -145,7 +197,7 @@ python3 - "$root" "$package" "$directory" <<'PY'
 import hashlib, json, pathlib, runpy, sys, tarfile, tempfile
 root, original, directory = map(pathlib.Path, sys.argv[1:])
 archive = runpy.run_path(str(root / 'deploy/build.py'))['archive']
-for label in ('updated', 'nginx-changed', 'nginx-invalid', 'broken', 'web-failure'):
+for label in ('updated', 'nginx-changed', 'nginx-invalid', 'broken', 'web-failure', 'gateway-failure'):
     with tempfile.TemporaryDirectory() as work:
         with tarfile.open(original) as source:
             source.extractall(work, filter='data')
@@ -164,6 +216,8 @@ for label in ('updated', 'nginx-changed', 'nginx-invalid', 'broken', 'web-failur
                 nginx.write('\n' + directive + '\n')
         if label == 'broken':
             (stage / 'backend/public/index.php').write_text('<?php http_response_code(503);')
+        if label == 'gateway-failure':
+            (stage / 'deploy/templates/gateway.conf').write_text('metpoker_fixture_invalid_directive on;\n')
         archive(stage, directory / (label + '.tar.gz'), git, 0)
 PY
 
@@ -185,7 +239,7 @@ site_status() {
   curl --silent --show-error --cacert "$directory/ca.crt" --resolve "$domain:443:127.0.0.1" \
     --output /dev/null --write-out '%{http_code}' "https://$domain$1"
 }
-services_before=$(sudo systemctl show --property=MainPID --value metpoker-authority.service metpoker-fpm.service)
+services_before=$(sudo systemctl show --property=MainPID --value metpoker-authority.service metpoker-gateway.service metpoker-fpm.service)
 site_before=$(sha256sum "$base/nginx-site.conf")
 backups_before=$(sudo ls -1 "$base/backups")
 test "$(site_status /phase-4a-1-probe)" = 200
@@ -200,7 +254,7 @@ reject_nginx_change() {
   cat "$log"
   grep -Fq '需要独立的 Nginx 站点配置更新流程' "$log"
   test "$version" = "$(basename "$(readlink "$base/current")")"
-  test "$services_before" = "$(sudo systemctl show --property=MainPID --value metpoker-authority.service metpoker-fpm.service)"
+  test "$services_before" = "$(sudo systemctl show --property=MainPID --value metpoker-authority.service metpoker-gateway.service metpoker-fpm.service)"
   test "$site_before" = "$(sha256sum "$base/nginx-site.conf")"
   test "$nginx_workers" = "$(pgrep -P "$(cat "$directory/nginx.pid")")"
   test "$backups_before" = "$(sudo ls -1 "$base/backups")"
@@ -247,8 +301,26 @@ test "$before" = "$(fingerprint)"
 test "$key_before" = "$(sudo sha256sum "$base/data/app.key")"
 run start
 run doctor --web --ca-file "$directory/ca.crt"
+file="$directory/gateway-failure.tar.gz"
+if run update "$file" --sha256 "$(sha256sum "$file" | cut -d ' ' -f1)" --ca-file "$directory/ca.crt" \
+    >"$directory/gateway-failure.log" 2>&1; then
+  echo 'Candidate with an invalid independent gateway configuration was accepted'; exit 1
+fi
+cat "$directory/gateway-failure.log"
+grep -Fq 'metpoker-gateway.service' "$directory/gateway-failure.log"
+grep -Fq '已恢复旧版本并保留维护状态。' "$directory/gateway-failure.log"
+test "$(site_status /profile/account)" = 503
+test "$version" = "$(basename "$(readlink "$base/current")")"
+neighbor
+run start
+run doctor --web --ca-file "$directory/ca.crt"
 run restart
 test "$before" = "$(fingerprint)"
+run stop
+test ! -S /run/metpoker-gateway/http.sock
+test ! -S /run/metpoker-fpm/http.sock
+neighbor stopped
+run start
 
 run backup-policy --at 03:40 --retention 7
 issued=$(run backup)
@@ -271,6 +343,8 @@ PY
 run restore "$backup" --activate RESTORE
 run doctor --web --ca-file "$directory/ca.crt"
 test "$key_before" = "$(sudo sha256sum "$base/data/app.key")"
+test "$proxy_before" = "$(sudo sha256sum "$base/config/gateway-token")"
+neighbor
 run logs | tail -20
 resources post-restore
 sudo ss -ltnp 'sport = :18790 or sport = :18791'

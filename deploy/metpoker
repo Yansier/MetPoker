@@ -32,10 +32,14 @@ if sys.platform.startswith('linux'):
 
 AUTHORITY = 'metpoker-authority.service'
 FPM = 'metpoker-fpm.service'
+GATEWAY = 'metpoker-gateway.service'
+GATEWAY_USER = 'metpoker-gateway'
 TIMER = 'metpoker-backup.timer'
-UNITS = (AUTHORITY, FPM, 'metpoker-backup.service', TIMER)
+SERVICES = (AUTHORITY, GATEWAY, FPM)
+UNITS = (*SERVICES, 'metpoker-backup.service', TIMER)
 SYSTEMD = Path('/etc/systemd/system')
 FPM_SOCKET = Path('/run/metpoker-fpm/http.sock')
+GATEWAY_SOCKET = Path('/run/metpoker-gateway/http.sock')
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 SUM = re.compile(r'[0-9a-f]{64}\Z')
 HOST = re.compile(r'(?=.{4,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z')
@@ -186,6 +190,16 @@ def preflight(config, base, idle=False):
     installed = php_probe(config['php'])
     fpm = command(config['fpm'], '-v').stdout.decode()
     require(re.search(r'^PHP ' + re.escape('.'.join(installed['php'].split('.')[:2])) + r'\.', fpm), 'PHP CLI 与 FPM 主次版本须一致。')
+    fpm_modules = set(command(config['fpm'], '-m').stdout.decode().lower().splitlines())
+    missing = {'pdo', 'pdo_sqlite', 'sqlite3', 'mbstring', 'openssl', 'sodium'} - fpm_modules
+    require(not missing, 'PHP-FPM 缺少扩展 ' + ', '.join(sorted(missing)))
+    fpm_info = command(config['fpm'], '-i').stdout.decode(errors='replace')
+    fpm_ini = re.search(r'^Loaded Configuration File => (.+)$', fpm_info, re.M)
+    fpm_sqlite = re.search(r'^SQLite Library(?: Version)? => ([0-9.]+)', fpm_info, re.M)
+    require(fpm_ini and fpm_sqlite, '无法核对 PHP-FPM 实际配置和 SQLite 版本。')
+    installed['fpm'] = {'php': fpm.split()[1], 'ini': fpm_ini[1].strip(), 'sqlite': fpm_sqlite[1]}
+    proxy = command(config['nginx'], '-v')
+    installed['nginx'] = (proxy.stderr or proxy.stdout).decode().strip()
     memory = re.search(r'^MemAvailable:\s+(\d+)', Path('/proc/meminfo').read_text(), re.M)
     require(memory and int(memory[1]) >= 768 * 1024, '可用内存不足 768 MiB，请在共享服务器上先确认容量。')
     require(shutil.disk_usage(base if base.exists() else base.parent).free >= 1024 ** 3, '实例文件系统可用空间不足 1 GiB。')
@@ -194,7 +208,8 @@ def preflight(config, base, idle=False):
         for port in (config['ws'], config['ipc']):
             require(not any(fields[3].endswith(f':{port}') for row in listeners if len(fields := row.split()) >= 4),
                     f'本地 TCP 端口 {port} 已被监听。')
-        require(not FPM_SOCKET.exists(), 'MetPoker FPM socket 已存在，请确认实例归属。')
+        require(not any(path.exists() or path.is_symlink() for path in (FPM_SOCKET, GATEWAY_SOCKET)),
+                'MetPoker FPM 或网关 socket 已存在，请确认实例归属。')
     return installed
 
 
@@ -240,6 +255,19 @@ def fastcgi_check(index):
     require(b'Status: 401' in output and b'"AUTH_REQUIRED"' in output, '独立 PHP-FPM 的应用探针失败。')
 
 
+def gateway_check(domain, token):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+        stream.settimeout(5)
+        stream.connect(str(GATEWAY_SOCKET))
+        stream.sendall((f'GET /api/v1/auth/me HTTP/1.1\r\nHost: {domain}\r\nConnection: close\r\n'
+                        f'X-MetPoker-Proxy-Token: {token}\r\nX-MetPoker-Scheme: https\r\n'
+                        'X-MetPoker-Client-IP: 127.0.0.1\r\n\r\n').encode())
+        with stream.makefile('rb') as response:
+            status = response.readline(1024)
+            require(b' 401 ' in status and b'"AUTH_REQUIRED"' in response.read(16_384),
+                    '独立 HTTP 网关的应用探针失败。')
+
+
 class Instance:
     def __init__(self, base):
         self.base = base
@@ -252,6 +280,9 @@ class Instance:
         self.backups = base / 'backups'
         self.logs = base / 'logs'
         self.nginx_site = base / 'nginx-site.conf'
+        self.gateway_dir = base / 'gateway'
+        self.proxy_token_file = self.config / 'gateway-token'
+        self.proxy_include = self.config / 'gateway-proxy.conf'
         self.maintenance = base / 'maintenance'
         self.settings = None
 
@@ -289,6 +320,7 @@ class Instance:
         require(self.info.is_file() and not self.info.is_symlink(), '未找到该 MetPoker 实例。')
         self.settings = json.loads(self.info.read_text())
         require(self.settings.get('instance') == str(self.base), '实例标记与目录不一致。')
+        require(self.settings.get('nginx'), '现有实例缺少隔离网关配置，须安排独立的部署迁移。')
 
     def environment(self, database=None):
         return {'METPOKER_DB': str(database or self.database), 'METPOKER_KEY_FILE': str(self.data / 'app.key'),
@@ -319,6 +351,17 @@ class Instance:
             'BASE': str(self.base), 'WS': str(self.settings['ws']),
         })
 
+    def proxy_token(self):
+        require(not self.proxy_token_file.is_symlink() and self.proxy_token_file.is_file()
+                and self.proxy_token_file.stat().st_uid == 0 and not self.proxy_token_file.stat().st_mode & 0o077,
+                '网关代理凭证权限异常。')
+        token = self.proxy_token_file.read_text().strip()
+        require(SUM.fullmatch(token), '网关代理凭证格式错误。')
+        return token
+
+    def render_proxy_include(self):
+        return f'proxy_set_header X-MetPoker-Proxy-Token {self.proxy_token()};\n'
+
     def prepare_files(self):
         user = pwd.getpwnam(self.settings['user'])
         for directory in (self.data, self.backups, self.logs):
@@ -328,14 +371,24 @@ class Instance:
             require(not directory.is_symlink() and directory.stat().st_uid == user.pw_uid
                     and not directory.stat().st_mode & 0o077, '实例私有目录权限异常。')
         nginx = pwd.getpwnam(self.settings['nginx_user'])
+        gateway = pwd.getpwnam(GATEWAY_USER)
         environment = self.environment()
         values = {'BASE': str(self.base), 'PYTHON': sys.executable, 'PHP': self.settings['php'], 'FPM': self.settings['fpm'],
                   'USER': user.pw_name, 'GROUP': grp.getgrgid(user.pw_gid).gr_name,
-                  'NGINX_USER': nginx.pw_name, 'NGINX_GROUP': grp.getgrgid(nginx.pw_gid).gr_name,
+                  'NGINX': self.settings['nginx'], 'NGINX_GROUP': grp.getgrgid(nginx.pw_gid).gr_name,
+                  'GATEWAY_USER': gateway.pw_name, 'GATEWAY_GROUP': grp.getgrgid(gateway.pw_gid).gr_name,
+                  'DOMAIN': self.settings['domain'], 'PROXY_TOKEN': self.proxy_token(),
                   'SCHEDULE': self.settings['schedule'], 'FPM_ENV': '\n'.join(f'env[{k}] = {v}' for k, v in environment.items())}
         templates = self.current / 'deploy/templates'
         atomic(self.config / 'runtime.env', '\n'.join(f'{k}={v}' for k, v in environment.items()) + '\n')
         atomic(self.config / 'fpm.conf', render(templates / 'fpm.conf', values))
+        self.gateway_dir.mkdir(mode=0o750, exist_ok=True)
+        require(not self.gateway_dir.is_symlink() and self.gateway_dir.stat().st_uid == 0
+                and not self.gateway_dir.stat().st_mode & 0o027, '独立网关配置目录权限异常。')
+        os.chown(self.gateway_dir, 0, gateway.pw_gid)
+        gateway_config = self.gateway_dir / 'nginx.conf'
+        atomic(gateway_config, render(templates / 'gateway.conf', values), 0o640)
+        os.chown(gateway_config, 0, gateway.pw_gid)
         config = self.config / 'fpm.conf'
         command(self.settings['fpm'], '--test', '--fpm-config', config)
         for service in UNITS:
@@ -374,6 +427,9 @@ class Instance:
         self.start_unit(FPM)
         wait_for(FPM_SOCKET.exists, 'PHP-FPM socket 未就绪。')
         fastcgi_check(self.current / 'backend/public/index.php')
+        self.start_unit(GATEWAY)
+        wait_for(GATEWAY_SOCKET.exists, '独立 HTTP 网关 socket 未就绪。')
+        gateway_check(self.settings['domain'], self.proxy_token())
         self.start_unit(AUTHORITY)
 
         def ready():
@@ -396,8 +452,8 @@ class Instance:
         if active(AUTHORITY):
             self.php('realtime', 'drain', timeout=5)
             wait_for(lambda: not active(AUTHORITY), '安全排空超时，维护状态已保留。', 65)
-        systemctl('stop', AUTHORITY, FPM)
-        require(not active(AUTHORITY) and not active(FPM), '实例服务仍在运行。')
+        systemctl('stop', *SERVICES)
+        require(not any(active(service) for service in SERVICES), '实例服务仍在运行。')
 
     def check_web(self, ca=None):
         host = self.settings['domain']
@@ -482,7 +538,10 @@ class Instance:
         manifest(candidate)
         nginx = self.render_nginx(candidate)
         require(nginx == self.render_nginx(old) and not self.nginx_site.is_symlink()
-                and self.nginx_site.is_file() and self.nginx_site.read_bytes() == nginx.encode(),
+                and self.nginx_site.is_file() and self.nginx_site.read_bytes() == nginx.encode()
+                and not self.proxy_include.is_symlink() and self.proxy_include.is_file()
+                and self.proxy_include.stat().st_uid == 0 and not self.proxy_include.stat().st_mode & 0o077
+                and self.proxy_include.read_bytes() == self.render_proxy_include().encode(),
                 'Nginx 站点片段有变更、缺失或与当前版本不一致。需要独立的 Nginx 站点配置更新流程。')
         preflight(self.settings, self.base)
         if not migrate:
@@ -549,14 +608,22 @@ class Instance:
             self.status()
             return
         config = self.settings
-        try:
-            user = pwd.getpwnam(config['user'])
-        except KeyError:
-            command('useradd', '--system', '--user-group', '--no-create-home', '--home-dir', '/nonexistent',
-                    '--shell', '/usr/sbin/nologin', config['user'])
-            user = pwd.getpwnam(config['user'])
-        require(0 < user.pw_uid < 1000 and user.pw_shell.endswith('/nologin') and user.pw_name != config['nginx_user'],
-                '应用运行用户须为独立的禁止登录系统账号。')
+        for name in (config['user'], GATEWAY_USER):
+            try:
+                account = pwd.getpwnam(name)
+            except KeyError:
+                command('useradd', '--system', '--user-group', '--no-create-home', '--home-dir', '/nonexistent',
+                        '--shell', '/usr/sbin/nologin', name)
+                account = pwd.getpwnam(name)
+            require(0 < account.pw_uid < 1000 and account.pw_shell.endswith('/nologin'),
+                    '应用和网关须使用独立的禁止登录系统账号。')
+        accounts = [pwd.getpwnam(name) for name in (config['user'], GATEWAY_USER, config['nginx_user'])]
+        require(len({account.pw_uid for account in accounts}) == len({account.pw_gid for account in accounts}) == 3,
+                '应用、网关和外层 Nginx 须使用不同的 UID 和主 GID。')
+        user = accounts[0]
+        if not self.proxy_token_file.exists() and not self.proxy_token_file.is_symlink():
+            atomic(self.proxy_token_file, secrets.token_hex(32) + '\n')
+        atomic(self.proxy_include, self.render_proxy_include())
         self.prepare_files()
         atomic(self.nginx_site, self.render_nginx(self.current), 0o644)
         key = self.data / 'app.key'
@@ -592,11 +659,11 @@ class Instance:
         self.maintenance.touch(mode=0o644, exist_ok=True)
         try:
             self.start()
-            systemctl('enable', self.config / AUTHORITY, self.config / FPM)
+            systemctl('enable', *(self.config / service for service in SERVICES))
             systemctl('enable', '--now', self.config / TIMER)
         except Exception:
-            systemctl('stop', AUTHORITY, FPM, TIMER, ok=False)
-            systemctl('disable', AUTHORITY, FPM, TIMER, ok=False)
+            systemctl('stop', *SERVICES, TIMER, ok=False)
+            systemctl('disable', *SERVICES, TIMER, ok=False)
             raise
         atomic(self.config / 'installed', 'initialized\n')
         self.maintenance.unlink(missing_ok=True)
@@ -610,9 +677,9 @@ class Instance:
         if result.returncode == 0:
             print(result.stdout.decode().strip())
         self.cli('db:verify')
-        require(active(AUTHORITY) and active(FPM) and result.returncode == 0 and json.loads(result.stdout)['ready']
+        require(all(active(service) for service in SERVICES) and result.returncode == 0 and json.loads(result.stdout)['ready']
                 and not self.maintenance.exists(), '实例当前未就绪。')
-        fastcgi_check(self.current / 'backend/public/index.php')
+        gateway_check(self.settings['domain'], self.proxy_token())
 
 
 def settings(args, base):
@@ -620,7 +687,8 @@ def settings(args, base):
     require(HOST.fullmatch(domain), '请输入不带协议、端口和路径的完整 HTTPS 域名。')
     require(all(1024 <= port <= 65535 for port in (args.ws_port, args.ipc_port)) and args.ws_port != args.ipc_port,
             'WS 和 IPC 须使用不同的合法内部端口。')
-    require(USER.fullmatch(args.user) and USER.fullmatch(args.nginx_user), '运行账号无效。')
+    require(USER.fullmatch(args.user) and USER.fullmatch(args.nginx_user)
+            and len({args.user, args.nginx_user, GATEWAY_USER}) == 3, '应用、网关和外层 Nginx 运行账号须不同。')
     pwd.getpwnam(args.nginx_user)
     php = args.php or shutil.which('php')
     require(php, '找不到 PHP CLI。可用 --php 指定现有安装。')
@@ -629,8 +697,12 @@ def settings(args, base):
     fpm = args.fpm or next((str(path) for path in (Path(php).parent.parent / 'sbin/php-fpm',
                             Path('/usr/sbin/php-fpm' + version)) if path.is_file()), None)
     require(fpm, '找不到同版本 PHP-FPM，可用 --fpm 指定现有安装。')
+    nginx = args.nginx or next((path for path in ('/www/server/nginx/sbin/nginx', shutil.which('nginx'))
+                                if path and Path(path).is_file()), None)
+    require(nginx, '找不到现有 Nginx，可用 --nginx 指定其二进制路径。')
     return {'instance': str(base), 'domain': domain, 'php': str(canonical(php)),
             'fpm': str(canonical(str(Path(fpm).resolve(strict=True)))), 'user': args.user, 'nginx_user': args.nginx_user,
+            'nginx': str(canonical(str(Path(nginx).resolve(strict=True)))),
             'ws': args.ws_port, 'ipc': args.ipc_port, 'retention': args.retention,
             'schedule': calendar(args.backup_time, args.retention)}
 
@@ -655,6 +727,7 @@ def main():
     install.add_argument('--domain')
     install.add_argument('--php')
     install.add_argument('--fpm')
+    install.add_argument('--nginx')
     install.add_argument('--user', default='metpoker')
     install.add_argument('--nginx-user', default='www')
     install.add_argument('--ws-port', type=int, default=18790)
@@ -687,6 +760,7 @@ def main():
         if not instance.info.exists():
             config = settings(args, instance.base)
             free_user(config['user'])
+            free_user(GATEWAY_USER)
             for unit in UNITS:
                 instance.own(unit)
             preflight(config, instance.base, idle=True)
@@ -712,7 +786,7 @@ def main():
             if args.web:
                 instance.check_web(args.ca_file)
         elif args.action == 'logs':
-            output = command('journalctl', '-u', AUTHORITY, '-u', FPM, '-u', 'metpoker-backup.service',
+            output = command('journalctl', '-u', AUTHORITY, '-u', GATEWAY, '-u', FPM, '-u', 'metpoker-backup.service',
                              '-n', '80', '--no-pager').stdout
             sys.stdout.buffer.write(output)
             operations = instance.config / 'operations.jsonl'

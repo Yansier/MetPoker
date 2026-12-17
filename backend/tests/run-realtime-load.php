@@ -106,11 +106,11 @@ final class RealtimeLoad
             $cleanup['remaining_escrow'] = $accounting['escrow_total'];
             $report = $this->report($worker, $seed, $warmup, $seconds, $minimum, $measure, $finish, $accounting, $cleanup, $assetBaseline);
             $report['settled_formal_hands_before_shutdown'] = $settledDuringRun;
-            $report['transport'] = $productionTopology ? 'nginx-https-fpm-wss' : 'loopback-http-ws';
+            $report['transport'] = $productionTopology ? 'nginx-https-unix-http-gateway-fpm-wss' : 'loopback-http-ws';
             if ($productionTopology) {
                 $report['linux_resources'] = json_decode((string) file_get_contents($this->directory . '/load-resources.json'),
                     true, flags: JSON_THROW_ON_ERROR);
-                if (array_diff(['nginx', 'fpm', 'authority'], array_keys($report['linux_resources']['process_groups'])) !== []) {
+                if (array_diff(['nginx', 'gateway', 'fpm', 'authority'], array_keys($report['linux_resources']['process_groups'])) !== []) {
                     throw new RuntimeException('Linux process resource samples are incomplete.');
                 }
             }

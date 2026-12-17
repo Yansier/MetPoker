@@ -1,11 +1,11 @@
 # MetPoker 单实例运维
 
-日常命令以 `sudo python3 /opt/metpoker/current/deploy/metpoker` 为前缀。自定义目录时，在子命令前传入 `--base /path/to/metpoker`。工具只管理 `metpoker-authority.service`、`metpoker-fpm.service`、`metpoker-backup.service` 和对应 timer。所有变更由实例锁串行。
+日常命令以 `sudo python3 /opt/metpoker/current/deploy/metpoker` 为前缀。自定义目录时，在子命令前传入 `--base /path/to/metpoker`。工具管理本实例的 `metpoker-authority.service`、`metpoker-gateway.service`、`metpoker-fpm.service`、`metpoker-backup.service` 和对应 timer。所有变更由实例锁串行。Python 3.10+ 可运行生产工具，Python 3.12+ 用于构建。
 
 | 子命令 | 操作 |
 | --- | --- |
-| `status` | 核对版本、维护状态、迁移、FPM 实际应答和权威就绪。未就绪时返回失败 |
-| `doctor --web` | 检查 CLI、FPM、内存和空间、SQLite、守恒、前端子路由、同源 HTTPS API 与 WSS。TLS 和域名均校验，浏览器入口只连接本机反代 |
+| `status` | 核对版本、维护状态、迁移、通过网关的实际 FPM 应答和权威就绪。未就绪时返回失败 |
+| `doctor --web` | 独立核对 CLI 和 FPM 版本、实际配置、扩展及 SQLite，再检查内存和空间、账目、网关、前端子路由、同源 HTTPS API 与 WSS。TLS 校验域名及证书 |
 | `start`、`stop`、`restart` | 控制本实例。停止前关闭入口并命令权威停止新开手，通过既有合法动作收尾。排空超时保留维护状态，供核对日志 |
 | `logs` | 查看本实例 systemd 日志和近期运维结果。运维结果按 256 KiB 保留两代，权威文件日志在 `logs/authority.log`，由 Workerman 按 10 MiB 上限轮转 |
 | `backup` | 生成独立的加密备份，恢复到临时副本后校验迁移和账目，发布对应 SHA-256 |
@@ -17,9 +17,13 @@
 
 ## 安装配置及共享服务器影响
 
-默认代码在 `releases/<SHA>`，`current` 是原子切换的版本链接。`config`、`data`、`logs` 和 `backups` 各自独立。Nginx 文档根必须指向 `frontend/dist`，PHP 只经本站 FastCGI socket 调用后端入口。保持宝塔的证书、ACME 和现有其他站点配置。若站点依赖默认 PHP 配置，先保留本站配置备份，再移除本站的重复 PHP include。针对同一个 Nginx 进程，必须通过 `nginx -t` 后才允许平滑重载。[Nginx WebSocket 说明](https://nginx.org/en/docs/http/websocket.html)
+默认代码在 `releases/<SHA>`，`current` 是原子切换的版本链接。`config`、`data`、`logs` 和 `backups` 各自独立。外层 Nginx 文档根为 `frontend/dist`，负责 TLS、静态前端和 WSS，并将 `/api/v1/` 转发到 `/run/metpoker-gateway/http.sock`。独立网关复用现有 Nginx 二进制，经 `/run/metpoker-fpm/http.sock` 进入固定 PHP 后端入口。保持宝塔的证书、ACME 和其他站点配置。移除本站重复的 PHP include 前必须备份。共享 Nginx 平滑加载前须通过 `nginx -t`。[Nginx WebSocket 说明](https://nginx.org/en/docs/http/websocket.html)
 
-FPM 复用已有匹配主次版本的二进制启动独立 master，使用专用 PHP 池，3 个按需子进程、128 MiB PHP 单请求上限，服务 cgroup 上限 768 MiB。权威服务保留一个 game worker，服务 cgroup 上限 320 MiB。FPM socket 的属主为 Nginx worker UID，模式为 `0600`。两个 TCP 端口只绑定 IPv4 loopback，应用使用专用 nologin 用户。共享宿主上的同 UID 进程可获得同样的 socket 权限，独立服务与 socket 权限仅覆盖本实例的访问边界。跨站点进程隔离还取决于实际运行身份、ACL 和宿主约束。[PHP-FPM 权限说明](https://www.php.net/manual/en/install.fpm.configuration.php) · [Nginx worker 用户](https://nginx.org/en/docs/ngx_core_module.html#user)
+FPM 复用同主次版本的二进制启动独立 master，使用 3 个按需子进程及 128 MiB 单请求上限，服务 cgroup 上限 768 MiB。权威服务保留一个 game worker，cgroup 上限 320 MiB。HTTP 网关以独立 nologin 身份运行一个 worker，cgroup 上限 48 MiB。两个原有 TCP 端口继续只监听 IPv4 loopback，API 网关无 TCP 监听。[PHP-FPM 权限说明](https://www.php.net/manual/en/install.fpm.configuration.php) · [Nginx Unix HTTP 代理](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass)
+
+FastCGI 目录为 `root:metpoker-gateway`、模式 `0750`，socket 属主为 `metpoker-gateway`、模式 `0600`。外层共享 `www` 只有 Unix HTTP 网关的连接权限。网关要求独立转发凭证，外层 Nginx 主进程读取 root 专用 include，网关从自己的受限配置读取同一凭证。禁止将配置转储或凭证写入日志和工单。共享 UID 的其他进程可尝试连接 HTTP 网关，访问 FastCGI 和读取凭证应由实际宿主权限验证。这一方案保护本实例的接入链路，整台共享宿主的隔离仍取决于各运行身份和系统约束。
+
+外层 Nginx 用实际 `$remote_addr` 和 `$scheme` 覆盖内部元数据，网关仅接受通过代理凭证核对的 HTTPS 元数据。PHP 收到的 `REMOTE_ADDR` 用于原限流，其它客户端转发头和代理凭证由网关截断。Cookie、Origin、CSRF、请求 ID 和账号上下文继续经既有 API 验证。本机连接不能授予业务权限。若生产站点另有前置代理，先核对实际 `$remote_addr` 与可信源策略。发现所有请求被合并为代理地址时停止上线，交由 Met 与所有者确认可信代理配置。
 
 安装预检要求至少 768 MiB 可用内存和 1 GiB 实例文件系统剩余空间。备份另按 SQLite 主文件与伴随文件大小检查临时空间。更新时 MetPoker 暂停接入，其他站点不随实例服务重启。安装创建专用应用用户和固定名称的四个 systemd 配置，新配置写入实例目录。`daemon-reload` 重读 systemd 定义，宝塔人工平滑重载共享 Nginx。应用 Nginx 日志按 `metpoker_nginx` 标签进入宿主日志，站点访问日志默认关闭。部署前在宿主预检其现行 journal 磁盘上限。
 
@@ -29,23 +33,23 @@ FPM 复用已有匹配主次版本的二进制启动独立 master，使用专用
 
 - 实际 Ubuntu 版本和 64 位架构，宝塔 Nginx、PHP CLI 和 PHP-FPM 的实际版本、二进制路径、模块和配置路径。
 - Nginx worker 的实际有效 UID/GID，以及与隔离判断有关的 PHP 项目实际运行身份。以进程身份核对面板配置。
-- MetPoker 独立应用 UID/GID、私有目录权限、FPM socket 与父目录的属主、模式和 ACL。确认哪些进程拥有访问权限，包括共用 Nginx UID 的情形。
+- MetPoker 应用和网关的独立 UID/GID，核对私有目录、HTTP 及 FastCGI socket 的属主、模式和 ACL。以共享 `www` 身份验证其仅可访问 HTTP 网关，核对代理凭证的可读边界及运行 PHP 进程无法获得该凭证。
 - 已占用端口、MetPoker 两个 loopback 端口和 FPM socket 路径、实例文件系统的剩余空间、备份余量与宿主当前可用内存。
 - `metpoker.xhimier.com` 的 DNS 指向、站点证书域名、有效期和证书链，以及现有站点 TLS/ACME 配置归属。
 
-发现运行身份复用、ACL 或宿主隔离与预期边界不符时，必须停止正式安装，记录实际边界并报 Met 与项目所有者决定处理方案。预检只需核对获授权的运行身份及配置归属。
+外层 Nginx 和其它 PHP 使用同一 `www` 身份时，专属网关用于隔离 FastCGI。发现 `www` 可以直接连接 FastCGI、可读取网关凭证，或实际访问边界与预期不符时，必须停止正式安装并报 Met 与项目所有者。预检仅核对获授权的运行身份与配置归属。旧直连拓扑若已运行，需另行安排迁移，本安装包面向全新生产实例。
 
 ## 更新与异常恢复
 
 先获取本阶段验收通过的指定版本包和校验值。从 Phase 4A 工具迁移或应用回退后，继续用从已校验的 Phase 4A.1 或更新运维包中取得的工具执行版本切换。候选库试迁移在隔离备份副本上进行。更新在旧服务退出后再次取得一致性备份，才迁移正式文件。服务就绪和账目通过后验证该域名的本机 HTTPS 与 WSS。
 
-普通 `update` 和 `rollback` 要求目标与当前发布渲染后的 Nginx 片段相同，并和磁盘上的 `nginx-site.conf` 一致。遇到模板变更、片段缺失或磁盘内容漂移时，命令在备份、维护、停服和切换前退出失败。校验通过的候选包可能已存入 `releases/`，此时仍以 `current` 为准。普通版本切换保留现有站点片段，且无共享 Nginx 重载步骤。
+普通 `update` 和 `rollback` 要求目标与当前发布渲染后的外层 Nginx 片段相同，并和磁盘上的 `nginx-site.conf` 一致。凭证 include 缺失或漂移也会在备份、维护、停服和切换前拒绝。校验通过的候选包可能已存入 `releases/`，活动版本仍以 `current` 为准。普通切换重启本实例的独立网关，保留共享站点片段及转发凭证。
 
 需要变更片段时，停止普通版本切换，单独安排本站配置维护。由 Met 与项目所有者确认切换和回退顺序。先备份本站配置并在隔离环境验证目标片段，再于获准维护窗口核对宝塔完整配置并执行 `nginx -t`。配置由运维人员通过宝塔平滑加载，随后通过实际 HTTPS/WSS 请求验证变更项已在新请求上生效。成功状态须同时具备该验证和应用账目检查。撤回时恢复本站已验证片段并检查实际加载结果，数据库遵循下述兼容回退边界。[Nginx 配置加载行为](https://nginx.org/en/docs/control.html)
 
 如果更新失败，入口继续处于维护状态。工具仅在旧版能验证当前 schema 时切回旧代码，从同一数据库运行。由维护人员查明失败原因，核对 HTTPS 和账目后恢复入口。旧 schema 与当前库不兼容时保留当前数据库及备份，按已验证的恢复方案处理。正式恢复可能舍弃备份时间后的业务，须以 `--activate RESTORE` 明确确认。
 
-强制退出、掉电或宿主重启后，权威启动先拿实例锁并恢复。未提交结算的手作废并恢复检查点，已提交结算照常保留，返还按原永久业务键进行。状态检查须显示权威就绪且账目正常。`systemctl` 自动开机启动只针对本实例两个服务及备份 timer。显式维护命令在实例锁内为本次启动清除对应服务的限流计数。systemd 的自动重启继续受服务自身的启动频率限制。
+强制退出、掉电或宿主重启后，权威启动先拿实例锁并恢复。未提交结算的手作废并恢复检查点，已提交结算照常保留，返还按原永久业务键进行。状态检查须显示网关、FPM、权威和账目正常。开机启动覆盖本实例三个运行服务及备份 timer。显式维护命令在实例锁内为本次启动清除对应服务的限流计数，自动重启继续受各服务的启动频率限制。
 
 ## 备份与密钥
 

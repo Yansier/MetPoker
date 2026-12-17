@@ -21,6 +21,7 @@ with tempfile.TemporaryDirectory(prefix='metpoker-package-check-') as temporary:
     assert package.name == f'metpoker-{revision}.tar.gz'
     assert installer['manifest'](extracted) == revision
     paths = [entry.relative_to(extracted) for entry in extracted.rglob('*') if entry.is_file()]
+    assert {'deploy/templates/gateway.conf', 'deploy/templates/metpoker-gateway.service'} <= {path.as_posix() for path in paths}
     forbidden = {'node_modules', 'tests', 'phpunit', 'var', '.env', '.git'}
     assert not any(forbidden.intersection(path.parts) or path.suffix in {'.sqlite', '.key', '.mpbk', '.log'} for path in paths)
     installed = json.loads((extracted / 'backend/vendor/composer/installed.json').read_text())

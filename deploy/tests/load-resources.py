@@ -33,18 +33,18 @@ def group(pid):
     return tuple(sum(metric) for metric in zip(root, *children))
 
 
-def measure(directory, database, fpm, nginx):
+def measure(directory, database, fpm, nginx, gateway):
     output = directory / 'load-resources.json'
     draft = output.with_suffix('.tmp')
     pid_path = Path(str(database) + '.realtime.pid')
-    pids = {'fpm': fpm, 'nginx': nginx}
+    pids = {'fpm': fpm, 'nginx': nginx, 'gateway': gateway}
     first, previous = {}, {}
     evidence = {'sampling_seconds': 2, 'logical_cpus': len(os.sched_getaffinity(0)),
                 'process_groups': {}, 'sqlite_peak_allocated_kib': 0,
                 'disk_free_at_start_bytes': shutil.disk_usage(directory).free}
     evidence['disk_free_min_bytes'] = evidence['disk_free_at_start_bytes']
 
-    while process(fpm) and process(nginx):
+    while process(fpm) and process(nginx) and process(gateway):
         if 'authority' not in pids and pid_path.is_file():
             pids['authority'] = int(pid_path.read_text().strip())
         now = time.monotonic()
@@ -78,4 +78,4 @@ def measure(directory, database, fpm, nginx):
 
 
 if __name__ == '__main__':
-    measure(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
+    measure(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]))
