@@ -51,6 +51,24 @@ FastCGI 目录为 `root:metpoker-gateway`、模式 `0750`，socket 属主为 `me
 
 强制退出、掉电或宿主重启后，权威启动先拿实例锁并恢复。未提交结算的手作废并恢复检查点，已提交结算照常保留，返还按原永久业务键进行。状态检查须显示网关、FPM、权威和账目正常。开机启动覆盖本实例三个运行服务及备份 timer。显式维护命令在实例锁内为本次启动清除对应服务的限流计数，自动重启继续受各服务的启动频率限制。
 
+## 恢复本次中断的首次安装
+
+以下流程仅适用于本次 Phase 4B.0.1 首装已经初始化、在独立网关启动失败后保留维护标记的实例。先按报告校验并解压新候选包，再从新解压目录执行。域名和各二进制路径用于核对原持久设置，Lua 库目录作为此次新增设置保存。
+
+```bash
+sudo python3 deploy/metpoker --base /opt/metpoker resume-install \
+  ../metpoker-<实测源码SHA>.tar.gz --sha256 <本包SHA256> \
+  --domain metpoker.xhimier.com --php /www/server/php/82/bin/php \
+  --fpm /www/server/php/82/sbin/php-fpm --nginx /www/server/nginx/sbin/nginx \
+  --nginx-user www --gateway-lua-dir /www/server/nginx/lib/lua
+```
+
+恢复沿用现有数据库、应用密钥、代理凭证、管理员和机器人映射。工具确认原实例未完成、服务归属和停机状态、原版本来源、候选包及磁盘片段，然后验证现有 schema 和账目。成功后按既有流程接入本站配置或复核已接入的 HTTPS/WSS，继续使用原管理员密码。
+
+恢复命令中断且安装完成标记尚未写入时，使用同一个包和同一 Lua 目录重试。恢复记录存在时，工具先安全停止此次恢复遗留的 MetPoker 服务。若完成标记已写入但入口仍在维护，运行普通 `status` 并用当前版本的 `start` 重新检查和开放。安装完成的实例使用正常更新或回退流程。
+
+排查网关启动可用 `sudo journalctl -u metpoker-gateway.service -n 80 --no-pager`。网关路径由 root 管理，库目录、祖先和文件须拒绝非 root 写入，服务身份需要读取匹配的 `resty.core` 及相关库。具备 `-e stderr` 的 Nginx 将启动日志交给 journal，旧版兼容路径也会准备独立的运行日志目录。[Nginx 启动参数](https://nginx.org/en/docs/switches.html) · [Lua 库配置](https://github.com/openresty/lua-resty-core)
+
 ## 备份与密钥
 
 定时备份默认本机时间 03:20，最多随机延迟 15 分钟，保留最近两份且最多 14 份，并清理超过 14 天的常规定时备份。首次安装可用 `--backup-time`、`--retention` 调整。仅校验通过且由工具命名的常规备份参与轮换。隔离恢复文件、正式恢复前保留的 SQLite 文件和旧发布目录应在确认无保留需求后由维护人员处理。磁盘压力下先核对本实例空间。

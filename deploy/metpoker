@@ -16,6 +16,7 @@ import shutil
 import socket
 import sqlite3
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -40,6 +41,8 @@ UNITS = (*SERVICES, 'metpoker-backup.service', TIMER)
 SYSTEMD = Path('/etc/systemd/system')
 FPM_SOCKET = Path('/run/metpoker-fpm/http.sock')
 GATEWAY_SOCKET = Path('/run/metpoker-gateway/http.sock')
+INCOMPLETE_LEGACY = '8c675f04924d5d4a21e5528559473701d5e375f1'
+LEGACY_INSTALLER_SHA = '9879135324011ca681594411f4b2d812b2479f511ea9c4e692fc23b985c5739e'
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 SUM = re.compile(r'[0-9a-f]{64}\Z')
 HOST = re.compile(r'(?=.{4,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z')
@@ -178,6 +181,41 @@ def canonical(value):
     return path
 
 
+def trusted_file(path, uid=0, private=False):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == uid
+            and not info.st_mode & (0o077 if private else 0o022), f'文件归属或权限异常 {path.name}。')
+
+
+def trusted_directory(path):
+    for entry in (*reversed(path.parents), path):
+        info = entry.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                f'目录须由 root 管理且拒绝组和其他用户写入 {entry}。')
+
+
+def gateway_lua_directory(value):
+    if value is None:
+        return None
+    path = canonical(value)
+    trusted_directory(path)
+
+    def walk_error(error):
+        raise error
+
+    for root, directories, files in os.walk(path, onerror=walk_error):
+        for name in directories:
+            entry = Path(root) / name
+            info = entry.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                    f'Lua 目录归属或权限异常 {entry}。')
+        for name in files:
+            trusted_file(Path(root) / name)
+    for module in ('resty/core.lua', 'resty/lrucache.lua'):
+        trusted_file(path / module)
+    return str(path)
+
+
 def calendar(clock, retention):
     require(re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', clock) and 2 <= retention <= 90,
             '备份时间须为 HH:MM，保留天数须为 2 至 90 天。')
@@ -256,16 +294,18 @@ def fastcgi_check(index):
     require(b'Status: 401' in output and b'"AUTH_REQUIRED"' in output, '独立 PHP-FPM 的应用探针失败。')
 
 
-def gateway_check(domain, token):
+def gateway_check(domain, token, *, startup=False):
+    path = '/' if startup else '/api/v1/auth/me'
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
         stream.settimeout(5)
         stream.connect(str(GATEWAY_SOCKET))
-        stream.sendall((f'GET /api/v1/auth/me HTTP/1.1\r\nHost: {domain}\r\nConnection: close\r\n'
+        stream.sendall((f'GET {path} HTTP/1.1\r\nHost: {domain}\r\nConnection: close\r\n'
                         f'X-MetPoker-Proxy-Token: {token}\r\nX-MetPoker-Scheme: https\r\n'
                         'X-MetPoker-Client-IP: 127.0.0.1\r\n\r\n').encode())
         with stream.makefile('rb') as response:
             status = response.readline(1024)
-            require(b' 401 ' in status and b'"AUTH_REQUIRED"' in response.read(16_384),
+            require(b' 404 ' in status if startup else
+                    b' 401 ' in status and b'"AUTH_REQUIRED"' in response.read(16_384),
                     '独立 HTTP 网关的应用探针失败。')
 
 
@@ -284,12 +324,14 @@ class Instance:
         self.gateway_dir = base / 'gateway'
         self.proxy_token_file = self.config / 'gateway-token'
         self.proxy_include = self.config / 'gateway-proxy.conf'
+        self.installed = self.config / 'installed'
+        self.resume_receipt = self.config / 'resume-install.json'
         self.maintenance = base / 'maintenance'
         self.settings = None
 
     @contextmanager
     def operation(self, action):
-        mutations = {'install', 'start', 'stop', 'restart', 'backup', 'backup-policy', 'update', 'rollback', 'restore'}
+        mutations = {'install', 'resume-install', 'start', 'stop', 'restart', 'backup', 'backup-policy', 'update', 'rollback', 'restore'}
         with (self.config / 'operations.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             outcome = 'failed'
@@ -322,6 +364,18 @@ class Instance:
         self.settings = json.loads(self.info.read_text())
         require(self.settings.get('instance') == str(self.base), '实例标记与目录不一致。')
         require(self.settings.get('nginx'), '现有实例缺少隔离网关配置，须安排独立的部署迁移。')
+
+    def check_gateway_lua(self):
+        directory = gateway_lua_directory(self.settings.get('gateway_lua_dir'))
+        if directory:
+            gateway = pwd.getpwnam(GATEWAY_USER)
+            edge = pwd.getpwnam(self.settings['nginx_user'])
+            result = command('runuser', '-u', gateway.pw_name, '-g', grp.getgrgid(edge.pw_gid).gr_name,
+                             '-G', grp.getgrgid(gateway.pw_gid).gr_name, '--', sys.executable, '-c',
+                             'import os, sys; sys.exit(not all(os.access(p, os.R_OK) for p in sys.argv[1:]))',
+                             Path(directory) / 'resty/core.lua', Path(directory) / 'resty/lrucache.lua', ok=False)
+            require(result.returncode == 0, '独立网关身份无法读取已指定的 Lua 库。')
+        return directory
 
     def environment(self, database=None):
         return {'METPOKER_DB': str(database or self.database), 'METPOKER_KEY_FILE': str(self.data / 'app.key'),
@@ -373,12 +427,18 @@ class Instance:
                     and not directory.stat().st_mode & 0o077, '实例私有目录权限异常。')
         nginx = pwd.getpwnam(self.settings['nginx_user'])
         gateway = pwd.getpwnam(GATEWAY_USER)
+        lua = self.check_gateway_lua()
+        nginx_help = command(self.settings['nginx'], '-h')
+        nginx_can_set_log = re.search(rb'(?m)^\s*-e\s+\S+', nginx_help.stderr + nginx_help.stdout)
         environment = self.environment()
         values = {'BASE': str(self.base), 'PYTHON': sys.executable, 'PHP': self.settings['php'], 'FPM': self.settings['fpm'],
                   'USER': user.pw_name, 'GROUP': grp.getgrgid(user.pw_gid).gr_name,
                   'NGINX': self.settings['nginx'], 'NGINX_GROUP': grp.getgrgid(nginx.pw_gid).gr_name,
                   'GATEWAY_USER': gateway.pw_name, 'GATEWAY_GROUP': grp.getgrgid(gateway.pw_gid).gr_name,
                   'DOMAIN': self.settings['domain'], 'PROXY_TOKEN': self.proxy_token(),
+                  'NGINX_LOG_ARGS': '-e stderr' if nginx_can_set_log else '',
+                  'GATEWAY_LUA': f'lua_package_path "{lua}/?.lua;{lua}/?/init.lua";\n'
+                                 f'    lua_package_cpath "{lua}/?.so";' if lua else '',
                   'SCHEDULE': self.settings['schedule'], 'FPM_ENV': '\n'.join(f'env[{k}] = {v}' for k, v in environment.items())}
         templates = self.current / 'deploy/templates'
         atomic(self.config / 'runtime.env', '\n'.join(f'{k}={v}' for k, v in environment.items()) + '\n')
@@ -428,9 +488,7 @@ class Instance:
         self.start_unit(FPM)
         wait_for(FPM_SOCKET.exists, 'PHP-FPM socket 未就绪。')
         fastcgi_check(self.current / 'backend/public/index.php')
-        self.start_unit(GATEWAY)
-        wait_for(GATEWAY_SOCKET.exists, '独立 HTTP 网关 socket 未就绪。')
-        gateway_check(self.settings['domain'], self.proxy_token())
+        self.start_gateway()
         self.start_unit(AUTHORITY)
 
         def ready():
@@ -439,6 +497,15 @@ class Instance:
 
         wait_for(ready, '权威进程未就绪，请检查日志。')
         print(json.dumps(self.ledger()))
+
+    def start_gateway(self, *, startup=False):
+        try:
+            self.start_unit(GATEWAY)
+            wait_for(lambda: GATEWAY_SOCKET.is_socket() and active(GATEWAY), '独立 HTTP 网关 socket 未就绪。', 10)
+            gateway_check(self.settings['domain'], self.proxy_token(), startup=startup)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            raise RuntimeError('独立 HTTP 网关启动或探针失败。请检查独立配置及匹配的 Lua 库。'
+                               ' 查看 sudo journalctl -u metpoker-gateway.service -n 80 --no-pager。') from None
 
     @staticmethod
     def start_unit(unit):
@@ -537,6 +604,9 @@ class Instance:
         old = self.current.resolve(strict=True)
         require(candidate != old, '目标就是当前版本。')
         manifest(candidate)
+        if self.settings.get('gateway_lua_dir'):
+            require('@GATEWAY_LUA@' in (candidate / 'deploy/templates/gateway.conf').read_text(),
+                    '目标版本不支持保留独立网关的 Lua 配置。')
         nginx = self.render_nginx(candidate)
         require(nginx == self.render_nginx(old) and not self.nginx_site.is_symlink()
                 and self.nginx_site.is_file() and self.nginx_site.read_bytes() == nginx.encode()
@@ -605,9 +675,17 @@ class Instance:
             require(self.current.resolve(strict=True) == candidate, '已有不同版本，请使用 update。')
         else:
             self.select(candidate)
-        if (self.config / 'installed').is_file():
+        if self.installed.is_file():
             self.status()
             return
+        require(candidate.name != INCOMPLETE_LEGACY and not self.resume_receipt.exists(),
+                '旧候选或已开始恢复的实例须使用 resume-install。')
+        if args.gateway_lua_dir is not None:
+            lua = gateway_lua_directory(args.gateway_lua_dir)
+            if self.settings.get('gateway_lua_dir') != lua:
+                require(not self.database.exists(), '已有数据库，普通安装不能更改持久 Lua 路径。')
+                self.settings['gateway_lua_dir'] = lua
+                atomic(self.info, json.dumps(self.settings, indent=2) + '\n')
         config = self.settings
         for name in (config['user'], GATEWAY_USER):
             try:
@@ -624,9 +702,19 @@ class Instance:
         user = accounts[0]
         if not self.proxy_token_file.exists() and not self.proxy_token_file.is_symlink():
             atomic(self.proxy_token_file, secrets.token_hex(32) + '\n')
-        atomic(self.proxy_include, self.render_proxy_include())
-        self.prepare_files()
-        atomic(self.nginx_site, self.render_nginx(self.current), 0o644)
+        self.maintenance.touch(mode=0o644, exist_ok=True)
+        try:
+            atomic(self.proxy_include, self.render_proxy_include())
+            self.prepare_files()
+            atomic(self.nginx_site, self.render_nginx(self.current), 0o644)
+            self.start_gateway(startup=True)
+            self.initialize_data(args, user)
+            self.complete_install()
+        except Exception:
+            self.quiet_install_cleanup()
+            raise
+
+    def initialize_data(self, args, user):
         key = self.data / 'app.key'
         if not key.exists():
             require(not self.database.exists(), '已有数据库但缺少密钥，禁止生成替代密钥。')
@@ -657,19 +745,128 @@ class Instance:
             atomic(mapping, json.dumps({f'slot-{index:02}': role for index, role in enumerate(roles, 1)}))
             os.chown(mapping, user.pw_uid, user.pw_gid)
         self.cli('bots:init', data=mapping.read_bytes())
-        self.maintenance.touch(mode=0o644, exist_ok=True)
-        try:
-            self.start()
-            systemctl('enable', *(self.config / service for service in SERVICES))
-            systemctl('enable', '--now', self.config / TIMER)
-        except Exception:
-            systemctl('stop', *SERVICES, TIMER, ok=False)
-            systemctl('disable', *SERVICES, TIMER, ok=False)
-            raise
-        atomic(self.config / 'installed', 'initialized\n')
+
+    def quiet_install_cleanup(self):
+        owned = []
+        for unit in (*SERVICES, TIMER):
+            try:
+                self.own(unit)
+            except RuntimeError:
+                continue
+            owned.append(unit)
+        if owned:
+            systemctl('stop', *owned, ok=False)
+            systemctl('disable', *owned, ok=False)
+
+    def complete_install(self):
+        self.start()
+        systemctl('enable', *(self.config / service for service in SERVICES))
+        systemctl('enable', '--now', self.config / TIMER)
+        atomic(self.installed, 'initialized\n')
         self.maintenance.unlink(missing_ok=True)
-        print(f'https://{config["domain"]}  宝塔站点配置片段 {self.nginx_site}')
+        print(f'https://{self.settings["domain"]}  宝塔站点配置片段 {self.nginx_site}')
         print('接入本站 HTTPS 配置并通过 nginx -t 后，运行 doctor --web。')
+
+    def check_stopped(self, *, retry=False):
+        pending = []
+        for unit in UNITS:
+            _, target = self.own(unit)
+            show = systemctl('show', '-p', 'ActiveState,MainPID,ControlPID,FragmentPath,Job', unit, ok=False)
+            fields = dict(line.split('=', 1) for line in show.stdout.decode().splitlines() if '=' in line)
+            require(fields.get('ActiveState'), f'无法核对服务状态 {unit}。')
+            if (fields['ActiveState'] not in ('inactive', 'failed') or fields.get('MainPID', '0') != '0'
+                    or fields.get('ControlPID', '0') != '0' or fields.get('Job') not in (None, '', '0')):
+                fragment = fields.get('FragmentPath')
+                require(retry and fragment and Path(fragment).resolve() == target,
+                        f'服务 {unit} 尚未停止，无法恢复首次安装。')
+                pending.append(unit)
+        if pending:
+            systemctl('stop', *pending)
+            self.check_stopped()
+
+    def verify_incomplete_data(self, candidate):
+        user = pwd.getpwnam(self.settings['user'])
+        for directory in (self.data, self.logs, self.backups):
+            info = directory.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == user.pw_uid and not info.st_mode & 0o077,
+                    '原实例私有目录权限异常。')
+        for file in (self.database, self.data / 'app.key', self.data / 'bot-roles.json'):
+            trusted_file(file, user.pw_uid, private=True)
+        trusted_file(self.proxy_include, private=True)
+        require(self.proxy_include.read_text() == self.render_proxy_include(), '原网关代理配置与凭证不一致。')
+        db = sqlite3.connect(self.database.as_uri() + '?mode=ro', uri=True)
+        try:
+            require(db.execute("SELECT role, status FROM accounts").fetchall() == [('admin', 'active')]
+                    and db.execute('SELECT count(*) FROM bot_profiles').fetchone()[0] == 12,
+                    '未发现旧安装已初始化的首管理员和默认机器人。')
+            for table in ('sessions', 'preauth_sessions', 'guest_sessions', 'rooms', 'hands'):
+                require(db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone() is None,
+                        '发现既有会话或牌局，不能按未完成的首次安装恢复。')
+        finally:
+            db.close()
+        self.cli('db:verify', release=candidate)
+        accounting = self.ledger(release=candidate)
+        require(accounting['escrow_total'] == 0 and accounting['transaction_count'] == 13
+                and accounting['wallet_total'] == accounting['issued_total'],
+                '账目已超出旧候选的首次初始化范围。')
+
+    def resume_install(self, args):
+        require(not os.path.lexists(self.installed), '实例已有安装完成标记，请使用正常运维命令。')
+        trusted_file(self.maintenance)
+        history = self.config / 'operations.jsonl'
+        trusted_file(history, private=True)
+        rows = [json.loads(line) for line in history.read_text().splitlines()]
+        require(any(row.get('action') == 'install' and row.get('outcome') == 'failed'
+                    and row.get('revision') == INCOMPLETE_LEGACY for row in rows)
+                and not any(row.get('outcome') == 'ok' and row.get('action') != 'stop' for row in rows),
+                '无可核对的旧候选失败安装记录，或实例已有成功运维记录。')
+        legacy = self.releases / INCOMPLETE_LEGACY
+        trusted_directory(legacy)
+        require(manifest(legacy) == INCOMPLETE_LEGACY and hash_file(legacy / 'deploy/metpoker') == LEGACY_INSTALLER_SHA,
+                '旧候选来源与已验收安装工具不一致。')
+        for option in ('domain', 'php', 'fpm', 'nginx', 'nginx_user'):
+            value = getattr(args, option)
+            if value is not None and option in ('php', 'fpm', 'nginx'):
+                value = str(Path(value).resolve(strict=True))
+            if value is not None:
+                require(value == self.settings[option], f'恢复参数与原实例设置不一致 {option}。')
+        candidate = self.stage(args)
+        require(candidate != legacy and '@GATEWAY_LUA@' in (candidate / 'deploy/templates/gateway.conf').read_text(),
+                '恢复目标必须是支持独立网关 Lua 配置的新候选。')
+        trusted_file(self.nginx_site)
+        require(self.nginx_site.read_bytes() == self.render_nginx(legacy).encode()
+                == self.render_nginx(candidate).encode(), '外层 Nginx 片段不一致，需独立站点配置维护。')
+        retry = os.path.lexists(self.resume_receipt)
+        if retry:
+            trusted_file(self.resume_receipt, private=True)
+            receipt = json.loads(self.resume_receipt.read_text())
+        lua = gateway_lua_directory(args.gateway_lua_dir if args.gateway_lua_dir is not None else
+                                    receipt['lua'] if retry else None)
+        settings = {key: value for key, value in self.settings.items() if key != 'gateway_lua_dir'}
+        expected = {'source': INCOMPLETE_LEGACY, 'target': candidate.name,
+                    'manifest': hash_file(candidate / 'manifest.json'), 'lua': lua,
+                    'settings': hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()}
+        require(self.current.is_symlink(), '找不到原候选版本链接。')
+        allowed = {Path('releases') / legacy.name}
+        if retry:
+            require(receipt == expected and self.settings.get('gateway_lua_dir') in (None, lua),
+                    '恢复参数或原实例设置已变化，请使用同一候选和 Lua 目录。')
+            allowed.add(Path('releases') / candidate.name)
+        require(self.current.readlink() in allowed, '当前版本不属于此次中断安装。')
+        self.check_stopped(retry=retry)
+        preflight(self.settings, self.base, idle=True)
+        self.verify_incomplete_data(candidate)
+        if not retry:
+            atomic(self.resume_receipt, json.dumps(expected, indent=2) + '\n')
+        self.settings['gateway_lua_dir'] = lua
+        atomic(self.info, json.dumps(self.settings, indent=2) + '\n')
+        self.select(candidate)
+        try:
+            self.prepare_files()
+            self.complete_install()
+        except Exception:
+            self.quiet_install_cleanup()
+            raise
 
     def status(self):
         version = self.current.resolve(strict=True).name
@@ -704,6 +901,7 @@ def settings(args, base):
     return {'instance': str(base), 'domain': domain, 'php': str(canonical(php)),
             'fpm': str(canonical(str(Path(fpm).resolve(strict=True)))), 'user': args.user, 'nginx_user': args.nginx_user,
             'nginx': str(canonical(str(Path(nginx).resolve(strict=True)))),
+            'gateway_lua_dir': gateway_lua_directory(args.gateway_lua_dir),
             'ws': args.ws_port, 'ipc': args.ipc_port, 'retention': args.retention,
             'schedule': calendar(args.backup_time, args.retention)}
 
@@ -712,11 +910,19 @@ def main():
     if len(sys.argv) == 4 and sys.argv[1] == 'unit-drain':
         drain_unit(*sys.argv[2:])
         return
+    if len(sys.argv) == 3 and sys.argv[1] == 'unit-gateway-lua':
+        require(os.geteuid() == 0, '网关路径检查须以 root 运行。')
+        instance = Instance(canonical(sys.argv[2]))
+        trusted_directory(instance.config)
+        trusted_file(instance.info, private=True)
+        instance.read()
+        instance.check_gateway_lua()
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base', default='/opt/metpoker')
     subs = parser.add_subparsers(dest='action', required=True)
-    install, verify, update = (subs.add_parser(name) for name in ('install', 'verify', 'update'))
-    for package in (install, verify, update):
+    install, resume, verify, update = (subs.add_parser(name) for name in ('install', 'resume-install', 'verify', 'update'))
+    for package in (install, resume, verify, update):
         package.add_argument('package', type=Path)
         package.add_argument('--sha256', required=True)
     update.add_argument('--ca-file')
@@ -725,10 +931,10 @@ def main():
     policy = subs.add_parser('backup-policy')
     policy.add_argument('--at', required=True)
     policy.add_argument('--retention', type=int, required=True)
-    install.add_argument('--domain')
-    install.add_argument('--php')
-    install.add_argument('--fpm')
-    install.add_argument('--nginx')
+    for installer in (install, resume):
+        for option in ('domain', 'php', 'fpm', 'nginx', 'gateway-lua-dir'):
+            installer.add_argument('--' + option)
+    resume.add_argument('--nginx-user')
     install.add_argument('--user', default='metpoker')
     install.add_argument('--nginx-user', default='www')
     install.add_argument('--ws-port', type=int, default=18790)
@@ -756,21 +962,33 @@ def main():
     os.umask(0o022)
     instance = Instance(canonical(args.base))
     config = None
-    if args.action == 'install':
+    if args.action in ('install', 'resume-install'):
         require(SUM.fullmatch(args.sha256) and hash_file(args.package) == args.sha256, '部署包 SHA-256 不匹配。')
-        if not instance.info.exists():
+        if args.action == 'resume-install':
+            trusted_directory(instance.config)
+            trusted_directory(instance.releases)
+            trusted_file(instance.info, private=True)
+            trusted_file(instance.config / 'operations.lock')
+        elif not instance.info.exists():
             config = settings(args, instance.base)
             free_user(config['user'])
             free_user(GATEWAY_USER)
             for unit in UNITS:
                 instance.own(unit)
             preflight(config, instance.base, idle=True)
-        instance.initialize_directory()
+        if args.action == 'install':
+            instance.initialize_directory()
     else:
         instance.read()
     with instance.operation(args.action):
+        if args.action not in ('install', 'resume-install', 'stop', 'status', 'doctor', 'logs'):
+            require(instance.installed.is_file() and not instance.installed.is_symlink(),
+                    '实例尚未完成首次安装，请先完成安装或使用受控恢复。')
         if args.action == 'install':
             instance.install(args, config)
+        elif args.action == 'resume-install':
+            instance.read()
+            instance.resume_install(args)
         elif args.action in ('start', 'restart'):
             if args.action == 'restart':
                 instance.stop()

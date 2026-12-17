@@ -21,6 +21,7 @@ sed -e "s|@BASE@/current|$root|g" -e "s|@BASE@/config/gateway-proxy.conf|$direct
     -e 's|error_log syslog:.*|error_log stderr warn;|' \
     "$root/deploy/templates/nginx.conf" > "$directory/site.conf"
 sed -e "s|@BASE@/current|$root|g" -e 's|@DOMAIN@|localhost|g' -e "s|@PROXY_TOKEN@|$token|g" \
+    -e 's|@GATEWAY_LUA@||g' \
     -e "s|/run/metpoker-gateway/http.sock|$directory/gateway.sock|g" \
     -e "s|/run/metpoker-gateway/nginx.pid|$directory/gateway.pid|g" \
     -e "s|/run/metpoker-fpm/http.sock|$directory/fpm.sock|g" \

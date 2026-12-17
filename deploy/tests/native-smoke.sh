@@ -16,6 +16,7 @@ digest=$(sha256sum "$package" | cut -d ' ' -f1)
 php=$(command -v php)
 fpm=${METPOKER_TEST_FPM:-/usr/sbin/php-fpm8.2}
 nginx=${METPOKER_TEST_NGINX:-/usr/sbin/nginx}
+gateway_nginx=${METPOKER_TEST_GATEWAY_NGINX:-$nginx}
 run() { sudo "$python" "$operator" --base "$base" "$@"; }
 cleanup() {
   result=$?
@@ -59,7 +60,7 @@ fi
 if run install "$package" --sha256 "$digest" --domain 'https://bad.test' --nginx-user www; then
   echo 'Wrong domain was accepted'; exit 1
 fi
-args=(install "$package" --sha256 "$digest" --domain "$domain" --nginx-user www --php "$php" --fpm "$fpm" --nginx "$nginx" --admin ci_admin --nickname 'QA operator' --password-stdin)
+args=(install "$package" --sha256 "$digest" --domain "$domain" --nginx-user www --php "$php" --fpm "$fpm" --nginx "$gateway_nginx" --admin ci_admin --nickname 'QA operator' --password-stdin)
 python3 -m http.server --bind 127.0.0.1 18790 >"$directory/conflict.log" 2>&1 &
 conflict=$!
 for ((i=0; i<30; ++i)); do ss -Hltn 'sport = :18790' | grep -q LISTEN && break; sleep 0.1; done
@@ -70,20 +71,25 @@ kill "$conflict"
 wait "$conflict" || true
 test ! -e "$base"
 
-printf '%s\n' "$password" | run "${args[@]}"
-run status
-sudo systemctl is-enabled metpoker-gateway.service
-resources post-install
 fingerprint() {
   sudo python3 - "$base/data/metpoker.sqlite" <<'PY'
 import hashlib, sqlite3, sys
 with sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True) as db:
     rows = [db.execute('SELECT * FROM ' + table + ' ORDER BY 1').fetchall()
-            for table in ('accounts', 'players', 'wallets', 'ledger_transactions')]
+            for table in ('accounts', 'players', 'wallets', 'ledger_transactions', 'bot_profiles')]
     assert len(rows[0]) == 1 and len(rows[1]) == 13
     print(hashlib.sha256(repr(rows).encode()).hexdigest())
 PY
 }
+if [[ -n ${METPOKER_TEST_LEGACY_PACKAGE:-} ]]; then
+  source "$root/deploy/tests/lua-resume.sh"
+  lua_resume
+else
+  printf '%s\n' "$password" | run "${args[@]}"
+fi
+run status
+sudo systemctl is-enabled metpoker-gateway.service
+resources post-install
 before=$(fingerprint)
 key_before=$(sudo sha256sum "$base/data/app.key")
 proxy_before=$(sudo sha256sum "$base/config/gateway-token")
@@ -243,7 +249,8 @@ for label in ('updated', 'nginx-changed', 'nginx-invalid', 'broken', 'web-failur
         if label == 'broken':
             (stage / 'backend/public/index.php').write_text('<?php http_response_code(503);')
         if label == 'gateway-failure':
-            (stage / 'deploy/templates/gateway.conf').write_text('metpoker_fixture_invalid_directive on;\n')
+            with (stage / 'deploy/templates/gateway.conf').open('a') as nginx:
+                nginx.write('\nmetpoker_fixture_invalid_directive on;\n')
         archive(stage, directory / (label + '.tar.gz'), git, 0)
 PY
 

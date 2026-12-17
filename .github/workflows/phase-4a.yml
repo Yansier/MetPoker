@@ -103,12 +103,17 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
+        lua: [false]
+        include:
+          - os: ubuntu-22.04
+            lua: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2
         with:
           php-version: '8.2'
@@ -149,6 +154,28 @@ jobs:
           /usr/sbin/php-fpm8.2 -i | grep -E 'PHP Version|Configuration File|sqlite|mbstring|sodium|openssl'
           nginx -v
           nproc; free -m; df -h /opt
+      - name: Prepare isolated Lua Nginx and rebuild the accepted old installer
+        if: matrix.lua
+        run: |
+          curl -fsS https://openresty.org/package/pubkey.gpg -o "$RUNNER_TEMP/openresty.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/openresty.asc" | grep -F 'E52218E7087897DC6DEA6D6D97DB7443D5EDEB74'
+          sudo gpg --dearmor -o /usr/share/keyrings/metpoker-ci-openresty.gpg "$RUNNER_TEMP/openresty.asc"
+          printf '%s\n' 'deb [arch=amd64 signed-by=/usr/share/keyrings/metpoker-ci-openresty.gpg] https://openresty.org/package/ubuntu jammy main' \
+            | sudo tee /etc/apt/sources.list.d/metpoker-ci-openresty.list >/dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends openresty
+          sudo systemctl stop openresty
+          sudo install -d -m 0755 /var/lib/metpoker-lua-fixture
+          sudo mv /usr/local/openresty/lualib /var/lib/metpoker-lua-fixture/lua
+          sudo test -f /var/lib/metpoker-lua-fixture/lua/resty/core.lua
+          sudo test -f /var/lib/metpoker-lua-fixture/lua/resty/lrucache.lua
+          old_sha=8c675f04924d5d4a21e5528559473701d5e375f1
+          python3 deploy/build.py --ref "$old_sha" --out "$RUNNER_TEMP/metpoker-legacy"
+          {
+            echo "METPOKER_TEST_LEGACY_PACKAGE=$RUNNER_TEMP/metpoker-legacy/metpoker-$old_sha.tar.gz"
+            echo 'METPOKER_TEST_GATEWAY_NGINX=/usr/local/openresty/nginx/sbin/nginx'
+            echo 'METPOKER_TEST_LUA_DIR=/var/lib/metpoker-lua-fixture/lua'
+          } >> "$GITHUB_ENV"
       - name: Test the same immutable production package with system Python
         run: |
           (cd frontend && npm ci && npx playwright install --with-deps chromium)
@@ -157,6 +184,7 @@ jobs:
           /usr/bin/python3 deploy/metpoker verify "$package" --sha256 "$(sha256sum "$package" | cut -d ' ' -f1)"
           bash deploy/tests/native-smoke.sh "$package" | tee "$RUNNER_TEMP/native-smoke.log"
       - name: Real Nginx HTTPS, FPM, and WSS load and long run
+        if: ${{ !matrix.lua }}
         working-directory: backend
         run: |
           composer install --no-interaction --prefer-dist
@@ -171,7 +199,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: native-linux-evidence-${{ matrix.os }}-${{ github.sha }}
+          name: native-linux-evidence-${{ matrix.os }}${{ matrix.lua && '-lua' || '' }}-${{ github.sha }}
           path: |
             ${{ runner.temp }}/native-smoke.log
             ${{ runner.temp }}/load-360.json
