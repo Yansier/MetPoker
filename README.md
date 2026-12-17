@@ -4,7 +4,7 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ## 当前状态
 
-Phase 4B.0.1 共享身份适配已交付，等待 Met 定向复审。[前端与本地预览](docs/FRONTEND.md) · [宝塔快速安装](docs/DEPLOYMENT_QUICKSTART.md) · [适配验收与生产候选](docs/reviews/PHASE_4B_0_1_REPORT.md)
+Phase 4B.0.2 宝塔 Lua 兼容与中断安装恢复待 Met 远程复审。[前端与本地预览](docs/FRONTEND.md) · [宝塔快速安装](docs/DEPLOYMENT_QUICKSTART.md) · [恢复命令、验收与生产候选](docs/reviews/PHASE_4B_0_2_REPORT.md)
 
 ## 技术栈
 
