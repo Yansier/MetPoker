@@ -154,6 +154,9 @@ for label in ('updated', 'nginx-changed', 'nginx-invalid', 'broken', 'web-failur
         (stage / 'manifest.json').unlink()
         (stage / 'version.json').write_text(json.dumps({'format': 1, 'git': git}) + '\n')
         (directory / (label + '.revision')).write_text(git)
+        if label == 'updated':
+            nginx = stage / 'deploy/templates/nginx.conf'
+            nginx.write_text(nginx.read_text().replace('@WS@', '18790'))
         if label in ('nginx-changed', 'nginx-invalid'):
             with (stage / 'deploy/templates/nginx.conf').open('a') as nginx:
                 directive = ('location = /phase-4a-1-probe { return 204; }' if label == 'nginx-changed'
@@ -166,6 +169,8 @@ PY
 
 before=$(fingerprint)
 version=$(basename "$(readlink "$base/current")")
+site_inode=$(stat -c %i "$base/nginx-site.conf")
+nginx_workers=$(pgrep -P "$(cat "$directory/nginx.pid")")
 file="$directory/updated.tar.gz"
 run update "$file" --sha256 "$(sha256sum "$file" | cut -d ' ' -f1)" --ca-file "$directory/ca.crt"
 run doctor --web --ca-file "$directory/ca.crt"
@@ -173,6 +178,8 @@ test "$before" = "$(fingerprint)"
 test "$version" != "$(basename "$(readlink "$base/current")")"
 run rollback "$version" --ca-file "$directory/ca.crt"
 test "$before" = "$(fingerprint)"
+test "$site_inode" = "$(stat -c %i "$base/nginx-site.conf")"
+test "$nginx_workers" = "$(pgrep -P "$(cat "$directory/nginx.pid")")"
 
 site_status() {
   curl --silent --show-error --cacert "$directory/ca.crt" --resolve "$domain:443:127.0.0.1" \
@@ -195,6 +202,7 @@ reject_nginx_change() {
   test "$version" = "$(basename "$(readlink "$base/current")")"
   test "$services_before" = "$(sudo systemctl show --property=MainPID --value metpoker-authority.service metpoker-fpm.service)"
   test "$site_before" = "$(sha256sum "$base/nginx-site.conf")"
+  test "$nginx_workers" = "$(pgrep -P "$(cat "$directory/nginx.pid")")"
   test "$backups_before" = "$(sudo ls -1 "$base/backups")"
   test "$before" = "$(fingerprint)"
   test "$key_before" = "$(sudo sha256sum "$base/data/app.key")"
@@ -207,6 +215,7 @@ for label in nginx-changed nginx-invalid; do
   reject_nginx_change update "$file" --sha256 "$(sha256sum "$file" | cut -d ' ' -f1)"
 done
 reject_nginx_change rollback "$(cat "$directory/nginx-changed.revision")"
+sudo "$nginx" -t -p "$directory" -c "$directory/nginx.conf"
 echo 'Rendered Nginx changes were rejected before backup, maintenance, service stop or selection.'
 
 file="$directory/broken.tar.gz"
@@ -222,8 +231,10 @@ test "$(site_status /profile/account)" = 503
 run start
 run doctor --web --ca-file "$directory/ca.crt"
 
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Unrelated MetPoker QA CA' \
+    -keyout "$directory/other-ca.key" -out "$directory/other-ca.crt" >/dev/null 2>&1
 file="$directory/web-failure.tar.gz"
-if run update "$file" --sha256 "$(sha256sum "$file" | cut -d ' ' -f1)" --ca-file "$directory/site.crt" \
+if run update "$file" --sha256 "$(sha256sum "$file" | cut -d ' ' -f1)" --ca-file "$directory/other-ca.crt" \
     >"$directory/web-failure.log" 2>&1; then
   echo 'Candidate with an untrusted HTTPS probe was accepted'; exit 1
 fi

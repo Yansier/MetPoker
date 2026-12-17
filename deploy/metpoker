@@ -251,6 +251,7 @@ class Instance:
         self.database = self.data / 'metpoker.sqlite'
         self.backups = base / 'backups'
         self.logs = base / 'logs'
+        self.nginx_site = base / 'nginx-site.conf'
         self.maintenance = base / 'maintenance'
         self.settings = None
 
@@ -313,6 +314,11 @@ class Instance:
         require(not alternate or Path(alternate).resolve() == target.resolve(), f'服务名 {path} 已被占用。')
         return link, target
 
+    def render_nginx(self, release):
+        return render(release / 'deploy/templates/nginx.conf', {
+            'BASE': str(self.base), 'WS': str(self.settings['ws']),
+        })
+
     def prepare_files(self):
         user = pwd.getpwnam(self.settings['user'])
         for directory in (self.data, self.backups, self.logs):
@@ -324,13 +330,12 @@ class Instance:
         nginx = pwd.getpwnam(self.settings['nginx_user'])
         environment = self.environment()
         values = {'BASE': str(self.base), 'PYTHON': sys.executable, 'PHP': self.settings['php'], 'FPM': self.settings['fpm'],
-                  'WS': str(self.settings['ws']), 'USER': user.pw_name, 'GROUP': grp.getgrgid(user.pw_gid).gr_name,
+                  'USER': user.pw_name, 'GROUP': grp.getgrgid(user.pw_gid).gr_name,
                   'NGINX_USER': nginx.pw_name, 'NGINX_GROUP': grp.getgrgid(nginx.pw_gid).gr_name,
                   'SCHEDULE': self.settings['schedule'], 'FPM_ENV': '\n'.join(f'env[{k}] = {v}' for k, v in environment.items())}
         templates = self.current / 'deploy/templates'
         atomic(self.config / 'runtime.env', '\n'.join(f'{k}={v}' for k, v in environment.items()) + '\n')
         atomic(self.config / 'fpm.conf', render(templates / 'fpm.conf', values))
-        atomic(self.base / 'nginx-site.conf', render(templates / 'nginx.conf', values), 0o644)
         config = self.config / 'fpm.conf'
         command(self.settings['fpm'], '--test', '--fpm-config', config)
         for service in UNITS:
@@ -475,6 +480,10 @@ class Instance:
         old = self.current.resolve(strict=True)
         require(candidate != old, '目标就是当前版本。')
         manifest(candidate)
+        nginx = self.render_nginx(candidate)
+        require(nginx == self.render_nginx(old) and not self.nginx_site.is_symlink()
+                and self.nginx_site.is_file() and self.nginx_site.read_bytes() == nginx.encode(),
+                'Nginx 站点片段有变更、缺失或与当前版本不一致。需要独立的 Nginx 站点配置更新流程。')
         preflight(self.settings, self.base)
         if not migrate:
             self.cli('db:verify', release=candidate)
@@ -549,6 +558,7 @@ class Instance:
         require(0 < user.pw_uid < 1000 and user.pw_shell.endswith('/nologin') and user.pw_name != config['nginx_user'],
                 '应用运行用户须为独立的禁止登录系统账号。')
         self.prepare_files()
+        atomic(self.nginx_site, self.render_nginx(self.current), 0o644)
         key = self.data / 'app.key'
         if not key.exists():
             require(not self.database.exists(), '已有数据库但缺少密钥，禁止生成替代密钥。')
@@ -590,7 +600,7 @@ class Instance:
             raise
         atomic(self.config / 'installed', 'initialized\n')
         self.maintenance.unlink(missing_ok=True)
-        print(f'https://{config["domain"]}  宝塔站点配置片段 {self.base / "nginx-site.conf"}')
+        print(f'https://{config["domain"]}  宝塔站点配置片段 {self.nginx_site}')
         print('接入本站 HTTPS 配置并通过 nginx -t 后，运行 doctor --web。')
 
     def status(self):

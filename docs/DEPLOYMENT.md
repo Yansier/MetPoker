@@ -83,6 +83,8 @@ Application user -> SQLite/WAL + logs + encrypted backups
 
 Nginx 终止 TLS，HTTP 请求交给 PHP-FPM 的 `backend/public/index.php`。Nginx 必须在受控 TLS 配置中设置可信的 HTTPS FastCGI 参数。应用依据服务器配置判断 HTTPS，不依据客户端可写代理头。实时阶段的 Workerman 由 systemd 管理，监听 loopback，起步使用单权威 game worker。服务使用非 root 专用用户，数据库及密钥目录实行最小权限且位于 Web 根目录之外。
 
+正式目标是多项目共享的宝塔服务器。独立 FPM 服务和 Unix socket 权限划分本实例的访问边界。同 UID 的 Nginx 与其他 PHP 进程仍可获得同样的 socket 访问权限，完整跨站点隔离须以宿主实际身份和额外隔离约束为准。正式安装前核对各项边界，发现与预期不符时停止并报告。[Phase 4B 预检清单](OPERATIONS.md#phase-4b-共享服务器预检)
+
 ## 3. 配置与秘密
 
 Phase 2A 由受控环境注入 `METPOKER_DB`、`METPOKER_KEY_FILE`、`METPOKER_ORIGIN`、`METPOKER_ENV`，可选 `METPOKER_KEY_ID` 默认为 `v1`。密钥文件为 32 字节的十六进制表示，在 POSIX 上必须禁止组与其他用户读取，在 Windows 上须由运行目录 ACL 限制访问。应用从主密钥分别派生认证、请求指纹、私牌和备份密钥。注册、游客与初始筹码的默认值由数据库迁移写入，管理接口只操作此白名单。
@@ -99,6 +101,8 @@ Phase 2A 由受控环境注入 `METPOKER_DB`、`METPOKER_KEY_FILE`、`METPOKER_O
 4. 原子切换 release 软链接，启动 HTTP，再运行崩溃恢复/守恒检查，最后启动 Workerman 接流量。
 5. 执行登录、练习房、普通房只读/小额受控冒烟和 WS 重连检查；观察错误、busy 和守恒指标。
 6. 失败则停止新流量，按数据库兼容性选择代码回滚或数据库恢复；所有操作记运维记录。
+
+普通 `update` 和 `rollback` 在备份或停服前核对目标、当前版本及本站磁盘上的 Nginx 片段。出现差异时返回失败，转入独立的本站配置变更流程。[站点配置变更与版本切换](OPERATIONS.md#更新与异常恢复)
 
 ## 5. Nginx 与 systemd 要点
 
