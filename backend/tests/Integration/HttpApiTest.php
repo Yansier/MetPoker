@@ -463,6 +463,78 @@ final class HttpApiTest extends TestCase
         self::assertSame(200, $this->request($admin, 'GET', '/admin/accounts')->status);
     }
 
+    public function testRegistrationSettingControlsOnlyInvitationFreeRegistration(): void
+    {
+        [$admin] = $this->admin();
+        $guest = [];
+        $this->request($guest, 'GET', '/auth/csrf');
+        $registration = static fn (string $username): array => [
+            'username' => $username, 'display_name' => 'Registration Matrix', 'password' => self::password(),
+        ];
+        $issue = fn (): array => $this->data($this->request($admin, 'POST', '/admin/invitations'));
+        $this->assertCode('REGISTRATION_CLOSED', $this->request($guest, 'POST', '/registrations', $registration('without_closed')));
+        $closed = $issue();
+        $invited = $this->request($guest, 'POST', '/registrations',
+            [...$registration('with_closed'), 'invitation_code' => $closed['invitation_code']]);
+        self::assertSame(201, $invited->status);
+
+        try {
+            self::assertSame(200, $this->request($admin, 'PATCH', '/admin/settings', ['registration_open' => true])->status);
+            self::assertSame(201, $this->request($guest, 'POST', '/registrations', $registration('without_open'))->status);
+            $open = $issue();
+            self::assertSame(201, $this->request($guest, 'POST', '/registrations',
+                [...$registration('with_open'), 'invitation_code' => $open['invitation_code']])->status);
+            $expired = $issue();
+            $this->services->store->execute('UPDATE invitations SET created_at=?,expires_at=? WHERE id=?',
+                [$this->clock->time - 10, $this->clock->time, $expired['id']]);
+            $revoked = $issue();
+            self::assertSame(200, $this->request($admin, 'DELETE', '/admin/invitations/' . $revoked['id'])->status);
+            foreach ([bin2hex(random_bytes(32)), $expired['invitation_code'], $closed['invitation_code'], $revoked['invitation_code']] as $index => $code) {
+                $reply = $this->request($guest, 'POST', '/registrations',
+                    [...$registration('invalid_invite_' . $index), 'invitation_code' => $code]);
+                self::assertSame(422, $reply->status);
+                $this->assertCode('INVALID_INVITATION', $reply);
+            }
+            self::assertSame(4, $this->services->store->one('SELECT COUNT(*) AS count FROM wallets')['count']);
+            self::assertSame(2, $this->services->store->one('SELECT COUNT(*) AS count FROM invitations WHERE used_count=1')['count']);
+        } finally {
+            $this->request($admin, 'PATCH', '/admin/settings', ['registration_open' => false]);
+        }
+    }
+
+    public function testWalletAdjustmentBindsOptionalExpectedActorBeforeReplayOrMutation(): void
+    {
+        [$first, , $account] = $this->admin();
+        $created = $this->data($this->request($first, 'POST', '/admin/accounts', [
+            'username' => 'second_wallet_admin', 'display_name' => 'Second Wallet Admin', 'role' => 'admin',
+        ]));
+        $second = [];
+        $this->request($second, 'GET', '/auth/csrf');
+        self::assertSame(200, $this->request($second, 'POST', '/auth/reset-session', [
+            'reset_credential' => $created['reset_credential'],
+        ])->status);
+        $password = self::password();
+        self::assertSame(200, $this->request($second, 'POST', '/auth/change-password', ['new_password' => $password])->status);
+        self::assertSame(200, $this->request($second, 'POST', '/auth/reauthenticate', ['password' => $password])->status);
+        $path = '/admin/wallet-adjustments';
+        $body = ['player_id' => $account['player_id'], 'amount' => 200, 'reason' => 'Bound wallet fixture'];
+        $key = 'bound-wallet-request';
+        $bound = $this->request($first, 'POST', $path, $body, id: $key, expectedAccount: $account['account_id']);
+        self::assertSame(201, $bound->status);
+        $foreign = $this->request($second, 'POST', $path, $body, id: $key, expectedAccount: $account['account_id']);
+        self::assertSame(403, $foreign->status);
+        $this->assertCode('FORBIDDEN', $foreign);
+        $legacy = $this->request($first, 'POST', $path, $body, id: $key);
+        self::assertSame($this->data($bound), $this->data($legacy));
+        $this->services->store->execute('DELETE FROM request_dedup WHERE request_id=?', [$key]);
+        $permanent = $this->request($first, 'POST', $path, $body, id: $key, expectedAccount: $account['account_id']);
+        self::assertSame($this->data($bound), $this->data($permanent));
+        self::assertSame(100_200, $this->services->funds->wallet($account['player_id'])['balance']);
+        self::assertSame(1, $this->services->store->one(
+            "SELECT COUNT(*) AS count FROM admin_audit_logs WHERE action='wallet.adjust' AND request_id=?", [$key],
+        )['count']);
+    }
+
     private function newApi(string $origin, bool $loopback = false): Api
     {
         $s = $this->services;
@@ -495,8 +567,12 @@ final class HttpApiTest extends TestCase
         string $contentType = 'application/json',
         ?string $raw = null,
         string $origin = self::ORIGIN,
+        ?string $expectedAccount = null,
     ): Response {
         $headers = ['origin' => $origin, 'x-request-id' => $id ?? 'http-test-' . ++$this->requestSequence];
+        if ($expectedAccount !== null) {
+            $headers['x-expected-account-id'] = $expectedAccount;
+        }
         if ($method !== 'GET') {
             $anonymous = in_array($path, ['/auth/login', '/auth/reset-session', '/guest-sessions', '/registrations'], true);
             $cookieName = $anonymous ? Endpoints::PREAUTH_CSRF : Endpoints::CSRF;

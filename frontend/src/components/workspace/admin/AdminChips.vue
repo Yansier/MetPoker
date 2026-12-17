@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { computed, inject, ref, watch } from 'vue'
+import { computed, inject, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { ApiError, write } from '../../../api/client'
+import { api, ApiError, errorLabel, requestId } from '../../../api/client'
 import { ledgerTypes, resourceId } from '../../../api/management'
 import type { LedgerItem, Statistics, Wallet } from '../../../api/management'
+import { useIdentity } from '../../../stores/identity'
 import { chipNumber, chips } from '../../../utils/poker'
-import { useAction, usePage, useResource, walletPending } from '../../../utils/workspace'
+import { clearPendingWallet, readPendingWallet, reservePendingWallet } from '../../../utils/walletAdjustment'
+import type { PendingWalletAdjustment } from '../../../utils/walletAdjustment'
+import { useAction, usePage, useResource, workspaceFailure } from '../../../utils/workspace'
 import ActionConfirm from '../ActionConfirm.vue'
 import ActionNotice from '../ActionNotice.vue'
 import LedgerList from '../LedgerList.vue'
@@ -18,7 +21,18 @@ type AdminStats = Statistics & Pick<Target, 'display_name' | 'kind'>
 const props = defineProps<{ section: string }>()
 const route = useRoute()
 const stats = computed(() => props.section === 'stats')
-const initial = typeof route.query.player === 'string' ? route.query.player : ''
+const identity = useIdentity()
+const administrator = computed(() => identity.current.kind === 'player' && identity.current.role === 'admin' ? identity.current.account : '')
+// The parent only mounts this workspace after checking the server session and recent authentication.
+const account = administrator.value
+const saved = shallowRef<PendingWalletAdjustment | null>(null)
+const storageProblem = ref('')
+if (!stats.value && account) {
+  try { saved.value = readPendingWallet(account) }
+  catch { storageProblem.value = '无法读取当前账号的钱包待确认记录，请恢复本标签页的会话存储后再试。' }
+}
+const pending = computed(() => administrator.value === account ? saved.value : null)
+const initial = pending.value?.player_id ?? (typeof route.query.player === 'string' ? route.query.player : '')
 const playerInput = ref(initial)
 const walletId = ref(initial)
 const lookup = useResource<Target>(() => !stats.value && walletId.value ? '/admin/players/' + resourceId(walletId.value) + '/wallet' : undefined)
@@ -28,7 +42,12 @@ const rangeError = ref('')
 const ledger = usePage<LedgerItem>(() => stats.value ? undefined : '/admin/ledger-transactions' + query.value)
 const statistics = usePage<AdminStats>(() => stats.value ? '/admin/player-stats' + query.value : undefined)
 const action = useAction()
-const pending = inject(walletPending)!
+const reportFailure = inject(workspaceFailure, () => {})
+const refreshingCsrf = ref(false)
+let mounted = true
+onScopeDispose(() => { mounted = false })
+const busy = computed(() => refreshingCsrf.value || action.busy.value)
+const blocked = computed(() => !!storageProblem.value || !!pending.value || busy.value)
 const result = ref<{ balance: number; transaction_id: string }>()
 const amount = ref('')
 const direction = ref('credit')
@@ -62,6 +81,7 @@ function lookupWallet() {
   else walletId.value = id
 }
 function prepare() {
+  if (blocked.value) return
   const target = lookup.value.value
   const parsed = chipNumber(amount.value)
   const comment = reason.value.trim()
@@ -80,24 +100,61 @@ function prepare() {
 function confirm() {
   const operation = review.value
   review.value = undefined
-  if (!operation || pending.value) return
-  pending.value = write('POST', '/admin/wallet-adjustments', {
-    player_id: operation.target.player_id, amount: operation.delta, reason: operation.reason,
-  })
-  void submit()
+  if (!operation || blocked.value || !account || administrator.value !== account) return
+  const request = { id: requestId(), player_id: operation.target.player_id, amount: operation.delta, reason: operation.reason }
+  try {
+    saved.value = reservePendingWallet(account, request)
+  } catch {
+    storageProblem.value = '无法在本标签页保存原请求编号，本次调整尚未发送。'
+    return
+  }
+  if (saved.value.id === request.id) void submit()
 }
-async function submit() {
+function resolve(request: PendingWalletAdjustment) {
+  if (pending.value !== request) return
+  try {
+    clearPendingWallet(account, request.id)
+    saved.value = null
+  } catch {
+    storageProblem.value = '无法清除本标签页的待确认记录，可用原编号再次核对。'
+  }
+}
+async function submit(retry = false) {
   const request = pending.value
-  if (!request || action.busy.value) return
+  if (!request || busy.value) return
+  if (retry) {
+    refreshingCsrf.value = true
+    try { await api('/auth/csrf') }
+    catch (error) {
+      if (mounted && pending.value === request) {
+        action.failed.value = true
+        action.notice.value = errorLabel(error) + ' 保留原请求编号 ' + request.id
+        reportFailure(error)
+      }
+      return
+    } finally { refreshingCsrf.value = false }
+    if (!mounted || pending.value !== request) return
+  }
   result.value = undefined
-  const receipt = await action.run<{ balance: number; transaction_id: string }>(request, '钱包调整已入账。', error => {
+  const { id, player_id, amount: delta, reason: comment } = request
+  const receipt = await action.run<{ balance: number; transaction_id: string }>({
+    method: 'POST', path: '/admin/wallet-adjustments', id, expectedAccountId: account,
+    body: { player_id, amount: delta, reason: comment },
+  }, '钱包调整已入账。', error => {
     if (pending.value !== request) return
-    if (error instanceof ApiError && (error.unknownResult || ['REAUTHENTICATION_REQUIRED', 'CSRF_INVALID', 'RATE_LIMITED'].includes(error.code))) {
-      action.notice.value += ' 保留原请求编号 ' + request.id
-    } else pending.value = null
+    // These terminal domain rejections leave the wallet unchanged. Authorization and transport failures leave the receipt unresolved.
+    if (error instanceof ApiError && ['INSUFFICIENT_WALLET_BALANCE', 'RESOURCE_NOT_FOUND', 'VALIDATION_ERROR'].includes(error.code)) {
+      resolve(request)
+    } else action.notice.value += ' 保留原请求编号 ' + request.id
   })
   if (!receipt || pending.value !== request) return
-  pending.value = null
+  if (typeof receipt.transaction_id !== 'string' || !receipt.transaction_id
+    || typeof receipt.balance !== 'number' || chipNumber(receipt.balance) === null) {
+    action.failed.value = true
+    action.notice.value = '服务端回执无法确认。保留原请求编号 ' + id
+    return
+  }
+  resolve(request)
   result.value = receipt
   amount.value = ''
   reason.value = ''
@@ -110,25 +167,27 @@ async function submit() {
     <section v-if="!stats" class="panel form-stack">
       <h3>永久钱包调整</h3>
       <form class="workspace-inline" @submit.prevent="lookupWallet">
-        <label>目标 Player ID<input v-model.trim="playerInput" required maxlength="128" :disabled="!!pending"></label>
-        <button class="btn btn-outline" :disabled="!!pending || lookup.loading.value">查找钱包</button>
+        <label>目标 Player ID<input v-model.trim="playerInput" required maxlength="128" :disabled="blocked"></label>
+        <button class="btn btn-outline" :disabled="blocked || lookup.loading.value">查找钱包</button>
       </form>
       <ReadStatus :loading="lookup.loading.value" :problem="lookup.problem.value" @retry="lookup.refresh" />
       <template v-if="lookup.value.value">
         <p class="id-text"><strong>{{ lookup.value.value.display_name }}</strong> · {{ lookup.value.value.kind === 'human' ? '真人' : '机器人' }} · {{ lookup.value.value.player_id }}</p>
         <p>当前钱包余额 <strong>{{ chips(lookup.value.value.wallet.balance) }}</strong> · 正式托管 {{ chips(lookup.value.value.wallet.escrow_balance) }}</p>
         <form class="workspace-inline" @submit.prevent="prepare">
-          <label>调整方向<select v-model="direction" :disabled="!!pending"><option value="credit">增加</option><option value="debit">扣除</option></select></label>
-          <label>调整金额<input v-model.trim="amount" inputmode="numeric" required maxlength="13" :disabled="!!pending"></label>
-          <label>调整原因<input v-model.trim="reason" required maxlength="250" :disabled="!!pending"></label>
-          <button class="btn btn-primary" :disabled="!!pending">检查调整</button>
+          <label>调整方向<select v-model="direction" :disabled="blocked"><option value="credit">增加</option><option value="debit">扣除</option></select></label>
+          <label>调整金额<input v-model.trim="amount" inputmode="numeric" required maxlength="13" :disabled="blocked"></label>
+          <label>调整原因<input v-model.trim="reason" required maxlength="250" :disabled="blocked"></label>
+          <button class="btn btn-primary" :disabled="blocked">检查调整</button>
         </form>
         <p v-if="invalid" class="notice error" role="alert">{{ invalid }}</p>
       </template>
+      <p v-if="storageProblem" class="notice error" role="alert">{{ storageProblem }}</p>
       <ActionNotice :text="action.notice.value" :failed="action.failed.value" />
       <div v-if="pending" class="notice" role="status">
-        <p class="id-text">原请求 {{ pending.id }} · {{ pending.body?.player_id }} · {{ pending.body?.amount }} · {{ pending.body?.reason }}</p>
-        <button class="btn btn-outline compact" :disabled="action.busy.value" @click="submit">使用原请求确认结果</button>
+        <p class="id-text">原请求 {{ pending.id }} · {{ pending.player_id }} · {{ pending.amount }} · {{ pending.reason }}</p>
+        <p class="fine">核对沿用原请求编号。服务端已入账时返回原回执，尚未入账时按原参数执行。</p>
+        <button class="btn btn-outline compact" :disabled="busy" @click="submit(true)">使用原请求确认结果</button>
       </div>
       <p v-if="result" class="id-text">回执钱包余额 {{ chips(result.balance) }} · 事务 {{ result.transaction_id }}</p>
     </section>

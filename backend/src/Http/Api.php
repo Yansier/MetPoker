@@ -143,6 +143,10 @@ final class Api
             }
             if ($route->scope === 'admin') {
                 $this->auth->assertAdmin($who);
+                $expectedAccount = $route->name === 'wallet_adjustment' ? $request->header('x-expected-account-id') : null;
+                if ($expectedAccount !== null && $expectedAccount !== $who->accountId) {
+                    throw new ApplicationError('FORBIDDEN', 403);
+                }
             } elseif ($route->scope !== 'guest') {
                 $this->auth->assertAuthenticated($who, $route->scope === 'account');
             }

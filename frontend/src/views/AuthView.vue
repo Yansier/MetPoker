@@ -15,8 +15,8 @@ const busy = ref(false)
 const notice = ref('')
 const error = ref(false)
 const restricted = computed(() => identity.current.kind === 'restricted')
-watch(tab, () => { notice.value = ''; form.value.password = ''; form.value.credential = '' })
-const headings = { login: '登录', register: '邀请码注册', guest: '以游客进入', reset: '兑换重置凭证' }
+watch(tab, () => { notice.value = ''; form.value.password = ''; form.value.credential = '' }, { flush: 'sync' })
+const headings = { login: '登录', register: '注册账号', guest: '以游客进入', reset: '兑换重置凭证' }
 
 async function enter() {
   busy.value = true
@@ -27,7 +27,10 @@ async function enter() {
     if (restricted.value) {
       await api(write('POST', '/auth/change-password', { new_password: password }))
     } else if (tab.value === 'register') {
-      await api(write('POST', '/registrations', { username, password, display_name: nickname, invitation_code: invite }, true))
+      const code = invite.trim()
+      await api(write('POST', '/registrations', {
+        username, password, display_name: nickname, ...(code ? { invitation_code: code } : {}),
+      }, true))
       tab.value = 'login'
       notice.value = '账号已创建，请登录。'
       return
@@ -82,7 +85,7 @@ async function enter() {
       <form class="form-stack" @submit.prevent="enter">
         <label v-if="!restricted && ['login', 'register'].includes(tab)">用户名<input v-model.trim="form.username" name="username" required maxlength="64" autocomplete="username"></label>
         <label v-if="!restricted && ['guest','register'].includes(tab)">昵称<input v-model.trim="form.nickname" name="nickname" required maxlength="32" autocomplete="nickname"></label>
-        <label v-if="!restricted && tab === 'register'">邀请码<input v-model.trim="form.invite" name="invite" required autocomplete="off"></label>
+        <label v-if="!restricted && tab === 'register'">邀请码（公开注册时可留空）<input v-model.trim="form.invite" name="invite" autocomplete="off"></label>
         <label v-if="!restricted && tab === 'reset'">一次性重置凭证<input v-model.trim="form.credential" name="reset-credential" type="password" required autocomplete="off"></label>
         <label v-if="restricted || ['login','register'].includes(tab)">{{ restricted ? '新密码' : '密码' }}<input v-model="form.password" name="password" type="password" required :minlength="restricted || tab === 'register' ? 12 : undefined" :autocomplete="restricted || tab === 'register' ? 'new-password' : 'current-password'"></label>
         <p v-if="notice" class="notice" :class="{ error }" :role="error ? 'alert' : 'status'">{{ notice }}</p>

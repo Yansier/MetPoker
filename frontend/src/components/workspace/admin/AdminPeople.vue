@@ -4,6 +4,7 @@ import { write } from '../../../api/client'
 import type { RequestSpec } from '../../../api/client'
 import { localTime, resourceId } from '../../../api/management'
 import type { Account, Invitation, Issued } from '../../../api/management'
+import { useIdentity } from '../../../stores/identity'
 import { chips } from '../../../utils/poker'
 import { useAction, usePage } from '../../../utils/workspace'
 import ActionConfirm from '../ActionConfirm.vue'
@@ -12,6 +13,7 @@ import PageNav from '../PageNav.vue'
 import ReadStatus from '../ReadStatus.vue'
 
 const props = defineProps<{ section: string }>()
+const identity = useIdentity()
 const invites = computed(() => props.section === 'invitations')
 const accounts = usePage<Account>(() => invites.value ? undefined : '/admin/accounts', true)
 const invitations = usePage<Invitation>(() => invites.value ? '/admin/invitations' : undefined, true)
@@ -25,6 +27,11 @@ const secret = ref<{ value: string; label: string; expires?: string }>()
 const copyProblem = ref('')
 const outcome = ref('')
 const disabled = computed(() => action.busy.value || !!action.uncertain.value || !!secret.value)
+
+function isSelf(account: Account) {
+  const current = identity.current
+  return current.kind === 'player' && current.role === 'admin' && current.account === account.account_id
+}
 
 function invitationStatus(row: Invitation) {
   if (row.used_at) return '已使用'
@@ -61,7 +68,9 @@ async function confirm(reason: string) {
     await submit(write('DELETE', '/admin/invitations/' + resourceId(target.invitation.id)))
   } else {
     const path = '/admin/accounts/' + resourceId(target.account.account_id)
-    if (target.type === 'reset') await submit(write('POST', path + '/password-reset', { reason }))
+    if (target.type === 'reset') {
+      if (!isSelf(target.account)) await submit(write('POST', path + '/password-reset', { reason }))
+    }
     else await submit(write('PATCH', path + '/status', { status: target.account.status === 'active' ? 'disabled' : 'active', reason }))
   }
 }
@@ -122,13 +131,15 @@ async function copySecret() {
         <table>
           <thead><tr><th>账号与玩家</th><th>角色</th><th>状态</th><th>钱包余额</th><th>操作</th></tr></thead>
           <tbody><tr v-for="row in accounts.rows.value" :key="row.account_id">
-            <td><strong>{{ row.display_name }}</strong> · {{ row.username }}<small>{{ row.player_id }}</small></td>
+            <td><strong>{{ row.display_name }}</strong> · {{ row.username }}
+              <span v-if="isSelf(row)" class="pill">当前账号</span><small>{{ row.player_id }}</small></td>
             <td>{{ row.role === 'admin' ? '管理员' : '注册玩家' }}</td>
             <td>{{ row.status === 'active' ? '启用' : '禁用' }}<small v-if="row.must_change_password">待设置密码</small></td>
             <td>{{ chips(row.wallet_balance) }}</td>
             <td><div class="control-row">
               <button class="btn btn-outline compact" :disabled="disabled" @click="confirmation = { type: 'status', account: row }">{{ row.status === 'active' ? '禁用账号' : '启用账号' }}</button>
-              <button class="btn btn-outline compact" :disabled="disabled || row.status === 'disabled'" @click="confirmation = { type: 'reset', account: row }">重置密码</button>
+              <RouterLink v-if="isSelf(row)" class="btn btn-outline compact" to="/profile/account">修改本人密码</RouterLink>
+              <button v-else class="btn btn-outline compact" :disabled="disabled || row.status === 'disabled'" @click="confirmation = { type: 'reset', account: row }">重置密码</button>
               <RouterLink class="btn btn-quiet compact" :to="{ path: '/admin/chips', query: { player: row.player_id } }">查看筹码</RouterLink>
             </div></td>
           </tr></tbody>

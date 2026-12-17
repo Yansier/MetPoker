@@ -37,6 +37,8 @@ Phase 2A 要求修改请求使用 `X-CSRF-Token`、精确匹配允许的 Origin�
 | `DELETE /guest-sessions/me` | G/Self | 验证游客 CSRF，撤销当前游客会话并清除对应 Cookie。 |
 | `POST /registrations` | 预认证及注册开关/有效邀请 | `username`、`display_name`、`password`、可选 `invitation_code`。邀请 7 天/一次，消费与 Account、Human Player 和初始钱包同事务 |
 
+`registration_open` 默认 `false`，控制省略 `invitation_code` 的请求，关闭时返回 `403 REGISTRATION_CLOSED`。两个开关状态都接受有效邀请。调用方未填写邀请码时 MUST 省略该字段。提供邀请码时 MUST 通过现有校验及原子消费，无效、到期、已使用或撤销的邀请返回 `422 INVALID_INVITATION`。
+
 登录失败统一 `AUTH_INVALID_CREDENTIALS`。重置或禁用递增授权代际并撤销旧 HTTP 会话。重复重置撤销旧凭证和旧 U 授权。凭证兑换和成功改密分别只能提交一次。U 仅可查自身认证状态、改密和登出。WS 断连与当前手安全收尾由 Phase 2B 接入。
 
 游客签发在写事务内重新检查当前会话，命中既有成功记录的重试也执行该检查。已有有效 P 时拒绝创建和重放，不发送 `Set-Cookie`。U 仍返回 `403 PASSWORD_CHANGE_REQUIRED`。
@@ -118,6 +120,8 @@ P 的成功房间查询、合法命令、已授权重放、游戏动作和主动
 | `POST /admin/rooms/{id}/close` | 必须提交 `reason`。已认证管理员，包括同时担任房主的管理员，提交受审计的安全关闭请求，已有手牌继续结算 |
 | `GET/PATCH /admin/settings` | 白名单为 `registration_open`、`guests_enabled`、`initial_chips` |
 | `GET /admin/audit-logs` | 只读管理员审计 |
+
+钱包调整可随原请求带 `X-Expected-Account-ID`。管理界面 MUST 发送首次确认该操作的 Account ID。服务端按 Cookie 实际认证主体复核该标识，不一致时返回 `403 FORBIDDEN`。此复核同时适用首次执行和重放。标识不参与原 HTTP 指纹，永久业务键仍由实际管理员 Account ID 与请求编号确定。
 
 ## 7. 关键请求示例
 

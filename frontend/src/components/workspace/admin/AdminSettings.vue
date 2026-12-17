@@ -18,7 +18,7 @@ const draft = ref({ registration_open: false, guests_enabled: false, initial_chi
 const problem = ref('')
 const changes = ref<Partial<Record<keyof Settings, boolean | number>>>()
 const blocked = computed(() => action.busy.value || !!action.uncertain.value)
-const labels: Record<string, string> = { registration_open: '开放注册', guests_enabled: '开放游客进入', initial_chips: '初始永久筹码' }
+const labels: Record<string, string> = { registration_open: '允许无邀请码公开注册', guests_enabled: '开放游客进入', initial_chips: '初始永久筹码' }
 watch(settings.value, value => {
   if (value) draft.value = { registration_open: value.registration_open.value === true, guests_enabled: value.guests_enabled.value === true,
     initial_chips: String(value.initial_chips.value) }
@@ -52,8 +52,8 @@ function confirm() {
     <template v-if="section === 'settings'">
       <ReadStatus :loading="settings.loading.value" :problem="settings.problem.value" @retry="settings.refresh" />
       <form v-if="settings.value.value" class="form-stack workspace-form" @submit.prevent="prepare">
-        <label class="check-field"><input v-model="draft.registration_open" type="checkbox" :disabled="blocked">开放注册</label>
-        <p class="muted">允许使用有效邀请码自助注册。</p>
+        <label class="check-field"><input v-model="draft.registration_open" type="checkbox" :disabled="blocked">{{ labels.registration_open }}</label>
+        <p class="muted">关闭公开注册不影响持有效邀请码注册。</p>
         <label class="check-field"><input v-model="draft.guests_enabled" type="checkbox" :disabled="blocked">开放游客进入</label>
         <p class="muted">允许签发临时游客身份用于练习房。</p>
         <label>初始永久筹码<input v-model.trim="draft.initial_chips" required inputmode="numeric" maxlength="13" :disabled="blocked"></label>

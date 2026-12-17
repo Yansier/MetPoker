@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, provide, ref, shallowRef, watch } from 'vue'
+import { computed, provide, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, ApiError, errorLabel, write } from '../api/client'
-import type { RequestSpec } from '../api/client'
-import { walletPending, workspaceFailure } from '../utils/workspace'
+import { workspaceFailure } from '../utils/workspace'
 import { useWorkspaceSession } from '../utils/workspaceSession'
 import { announceSessionChange } from '../stores/sessionEvents'
 import AdminOverview from '../components/workspace/admin/AdminOverview.vue'
@@ -30,20 +29,18 @@ const section = computed(() => {
   return Object.hasOwn(modules, key) ? key as keyof typeof modules : 'overview'
 })
 const { player, freshAdmin, checking, problem, verify, accessFailure } = useWorkspaceSession()
-const pendingAdjustment = shallowRef<RequestSpec | null>(null)
 const password = ref('')
 const reauthBusy = ref(false)
 const reauthProblem = ref('')
 const reauthRequired = ref(false)
 const navOpen = ref(false)
-provide(walletPending, pendingAdjustment)
 provide(workspaceFailure, error => {
   if (error instanceof ApiError && error.code === 'REAUTHENTICATION_REQUIRED') {
     reauthRequired.value = true
     password.value = ''
   } else accessFailure(error)
 })
-watch(() => player.value?.account, () => { pendingAdjustment.value = null; password.value = ''; reauthProblem.value = '' }, { flush: 'sync' })
+watch(() => player.value?.account, () => { password.value = ''; reauthProblem.value = '' }, { flush: 'sync' })
 watch(() => player.value?.session, () => { reauthRequired.value = false; password.value = ''; reauthProblem.value = '' }, { flush: 'sync' })
 watch(section, () => { navOpen.value = false; password.value = ''; reauthProblem.value = '' })
 

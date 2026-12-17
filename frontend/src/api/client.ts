@@ -25,6 +25,8 @@ const errors: Record<string, string> = {
   LAST_ACTIVE_ADMIN: '必须保留至少一个启用的管理员账号。',
   IDEMPOTENCY_KEY_REUSED: '该请求标识已经用于不同的操作。',
   USERNAME_TAKEN: '用户名已被使用。',
+  REGISTRATION_CLOSED: '当前未开放无邀请码注册，请输入有效邀请码。',
+  INVALID_INVITATION: '邀请码无效、已过期、已使用或已撤销，请核对后重试。',
   PRIVATE_HISTORY_UNAVAILABLE: '此手的私有历史暂时无法读取，请稍后重试。',
   RATE_LIMITED: '操作过于频繁，请稍后再试。',
   DATABASE_BUSY: '服务正忙，可使用原请求重试。',
@@ -37,7 +39,7 @@ export function errorLabel(error: unknown): string {
 }
 
 export type Json = Record<string, unknown>
-export type RequestSpec = { method: string; path: string; body?: Json; preauth?: boolean; id?: string }
+export type RequestSpec = { method: string; path: string; body?: Json; preauth?: boolean; id?: string; expectedAccountId?: string }
 export function requestId() { return crypto.randomUUID() }
 export function write(method: string, path: string, body?: Json, preauth = false): RequestSpec {
   return { method, path, body, preauth, id: requestId() }
@@ -61,6 +63,7 @@ export async function api<T>(request: RequestSpec | string): Promise<T> {
     if (!csrf || !spec.id) throw new ApiError('CSRF_INVALID', 403)
     headers['X-CSRF-Token'] = csrf
     headers['X-Request-ID'] = spec.id
+    if (spec.expectedAccountId) headers['X-Expected-Account-ID'] = spec.expectedAccountId
     headers['Content-Type'] = 'application/json'
   }
   const abort = new AbortController()

@@ -1,10 +1,9 @@
 import { computed, inject, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import type { InjectionKey, Ref } from 'vue'
+import type { InjectionKey } from 'vue'
 import { api, ApiError, errorLabel } from '../api/client'
 import type { RequestSpec } from '../api/client'
 
 export const workspaceFailure: InjectionKey<(error: unknown) => void> = Symbol('workspaceFailure')
-export const walletPending: InjectionKey<Ref<RequestSpec | null>> = Symbol('walletPending')
 
 export function useResource<T>(path: () => string | undefined) {
   const reportFailure = inject(workspaceFailure, () => {})
