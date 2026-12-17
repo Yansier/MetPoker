@@ -396,11 +396,14 @@ class Instance:
                     tls.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n'.encode())
                     return tls.makefile('rb').readline(1024).decode('ascii')
 
-        require(' 200 ' in request('/profile/account', 'Connection: close\r\n'), '前端子路由未正确返回。')
-        require(' 401 ' in request('/api/v1/auth/me', 'Connection: close\r\n'), 'HTTPS API 未正确返回。')
+        frontend = request('/profile/account', 'Connection: close\r\n')
+        require(' 200 ' in frontend, f'前端子路由未正确返回。{frontend.strip()}')
+        api = request('/api/v1/auth/me', 'Connection: close\r\n')
+        require(' 401 ' in api, f'HTTPS API 未正确返回。{api.strip()}')
         upgrade = f'Origin: https://{host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
         upgrade += 'Sec-WebSocket-Key: ' + base64.b64encode(secrets.token_bytes(16)).decode() + '\r\n'
-        require(' 101 ' in request('/ws', upgrade), 'WSS 握手失败。')
+        websocket = request('/ws', upgrade)
+        require(' 101 ' in websocket, f'WSS 握手失败。{websocket.strip()}')
         print('HTTPS、前端子路由、API 和 WSS 正常。')
 
     def backup(self, release=None, rotate=True):

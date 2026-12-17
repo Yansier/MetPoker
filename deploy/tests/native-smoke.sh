@@ -20,6 +20,7 @@ cleanup() {
   result=$?
   if (( result != 0 )); then
     sudo journalctl --no-pager -n 70 -u metpoker-authority.service -u metpoker-fpm.service || true
+    sudo journalctl --no-pager -n 25 -t metpoker_nginx || true
     sudo tail -20 "$directory/nginx.error.log" 2>/dev/null || true
   fi
   if sudo test -f "$base/config/instance.json"; then
