@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 [[ ${GITHUB_ACTIONS:-} == true || ${METPOKER_DISPOSABLE_LINUX:-} == 1 ]] || { echo 'Disposable Linux only'; exit 2; }
 package=$(realpath "$1")
@@ -32,6 +32,7 @@ cleanup() {
   if sudo test -f "$parent/neighbor/fpm.pid"; then sudo kill -QUIT "$(sudo cat "$parent/neighbor/fpm.pid")" || true; fi
 }
 trap cleanup EXIT
+trap 'printf "Native fixture failed at line %s\n" "$LINENO" >&2' ERR
 
 resources() {
   printf '=== Systemd resource observation %s ===\n' "$1"
@@ -154,6 +155,7 @@ assert result == {"uid": int(sys.argv[1]), "fpm_blocked": True, "gateway": sys.a
 ' "$(id -u www)" "${1:-denied}"
 }
 neighbor
+sudo stat -c '%U:%G:%a %n' /run/metpoker-fpm /run/metpoker-fpm/http.sock /run/metpoker-gateway /run/metpoker-gateway/http.sock
 test "$(sudo stat -c '%U:%a' /run/metpoker-fpm/http.sock)" = metpoker-gateway:600
 test "$(sudo stat -c '%U:%G:%a' /run/metpoker-fpm)" = root:metpoker-gateway:750
 test "$(ps -o euser:32= -p "$gateway_before" | xargs)" = metpoker-gateway
@@ -161,10 +163,17 @@ test "$(ps -o euid= --ppid "$(cat "$directory/nginx.pid")" | xargs)" = "$(id -u 
 edge_worker=$(pgrep -P "$(cat "$directory/nginx.pid")")
 sudo -u www test ! -r "$base/config/gateway-proxy.conf"
 sudo -u www test ! -r "$base/gateway/nginx.conf"
-sudo -u www test ! -r "/proc/$edge_worker/mem"
+sudo -u www "$python" - "$edge_worker" <<'PY'
+import sys
+try:
+    with open('/proc/' + sys.argv[1] + '/mem', 'rb'):
+        raise AssertionError('Sibling www process can open the trusted edge worker memory')
+except PermissionError:
+    pass
+PY
 "$python" "$root/deploy/tests/gateway-boundaries.py" "$directory/ca.crt"
 echo 'Shared www PHP-FPM and edge workers retain HTTP and cannot directly reach MetPoker FastCGI or read proxy credentials.'
-for path in /.env /index.php /backend/public/index.php /database/migrations /data/metpoker.sqlite /app.key; do
+for path in /.env /index.php /backend/public/index.php /database/migrations /data/metpoker.sqlite /app.key /gateway/nginx.conf /config/gateway-proxy.conf; do
   status=$(curl --silent --show-error --cacert "$directory/ca.crt" --resolve "$domain:443:127.0.0.1" \
     --output "$directory/path-response" --write-out '%{http_code}' "https://$domain$path")
   if [[ $status != 404 ]]; then grep -q '<div id="app">' "$directory/path-response"; fi

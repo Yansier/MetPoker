@@ -90,7 +90,7 @@ HTTP 会话完成认证，WS 连接使用短时一次性票据。连接绑定 ac
 
 ## 9. 可观测性与运维
 
-宝塔生产拓扑由 Nginx 只公开 `frontend/dist`，同源 API 通过本站的独立 PHP-FPM socket，WSS 通过 loopback 权威服务。PHP-FPM 复用已有兼容二进制并运行独立进程池。版本目录与数据库、密钥和运维日志分离。安装与更新使用明确的版本包和加密备份，并在实例维护窗口内调用既有排空、迁移和恢复入口。[单实例运维](OPERATIONS.md)
+宝塔生产拓扑由外层 Nginx 终止 TLS 并公开 `frontend/dist`。同源 API 通过 Unix HTTP 连接到独立 Nginx 网关，再由网关使用专属 FastCGI socket。WSS 通过 loopback 权威服务。网关与 PHP-FPM 复用宿主已有兼容二进制，运行各自的 systemd 服务。版本目录与数据库、密钥和运维日志分离。安装与更新使用明确的版本包和加密备份，并在实例维护窗口内调用既有排空、迁移和恢复入口。[单实例运维](OPERATIONS.md)
 
 结构化日志包含 request_id、room_id、hand_id、state_version 和错误码，排除密码、会话令牌与私有牌。关键指标包括活跃连接/房间、命令延迟、非法/过期动作、SQLite busy、结算/恢复次数和守恒校验失败。守恒失败属于阻断性事件：停止受影响房间新开手并提示管理员检查，绝不自动补币。
 

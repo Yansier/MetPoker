@@ -164,7 +164,8 @@ def php_probe(php):
     if (PHP_INT_SIZE !== 8 || PHP_VERSION_ID < 80200) exit(2);
     $db = new PDO("sqlite::memory:"); $db->exec("CREATE TABLE test (n INTEGER) STRICT");
     $db->beginTransaction(); $db->exec("INSERT INTO test VALUES (1)"); $db->rollBack();
-    if ($db->query("SELECT count(*) FROM test")->fetchColumn() !== 0) exit(3);
+    if ($db->query("SELECT count(*) FROM test")->fetchColumn() !== 0
+        || $db->query("SELECT json_extract('[1]', '$[0]')")->fetchColumn() !== 1) exit(3);
     echo json_encode(["php" => PHP_VERSION, "bits"=>PHP_INT_SIZE * 8,"sqlite"=>SQLite3::version()["versionString"],
                       "ini"=>php_ini_loaded_file()]);
     '''

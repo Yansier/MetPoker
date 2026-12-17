@@ -33,7 +33,7 @@ FastCGI 目录为 `root:metpoker-gateway`、模式 `0750`，socket 属主为 `me
 
 - 实际 Ubuntu 版本和 64 位架构，宝塔 Nginx、PHP CLI 和 PHP-FPM 的实际版本、二进制路径、模块和配置路径。
 - Nginx worker 的实际有效 UID/GID，以及与隔离判断有关的 PHP 项目实际运行身份。以进程身份核对面板配置。
-- MetPoker 应用和网关的独立 UID、网关的私有附加组，核对私有目录、HTTP 及 FastCGI socket 的属主、模式和 ACL。以共享 `www` 身份验证其仅可访问 HTTP 网关，核对代理凭证的可读边界及运行 PHP 进程无法获得该凭证。
+- MetPoker 应用和网关的独立 UID、网关的私有附加组，核对私有目录、HTTP 及 FastCGI socket 的属主、模式和 ACL。以相关 PHP worker 的实际权限验证其仅可访问 HTTP 网关。核对代理配置文件不可读，并确认共享身份无法打开可信 Nginx worker 的进程内存。此检查无需读取任何内存内容。
 - 已占用端口、MetPoker 两个 loopback 端口和 FPM socket 路径、实例文件系统的剩余空间、备份余量与宿主当前可用内存。
 - `metpoker.xhimier.com` 的 DNS 指向、站点证书域名、有效期和证书链，以及现有站点 TLS/ACME 配置归属。
 

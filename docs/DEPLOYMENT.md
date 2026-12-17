@@ -76,14 +76,14 @@ php -S 127.0.0.1:8765 -t public public/index.php
 ## 2. Ubuntu 生产拓扑
 
 ```text
-Internet -> Nginx :443 -> PHP HTTP service
-                      └-> Workerman WSS service (loopback)
+Internet -> 宝塔 Nginx :443 -> Unix HTTP 网关 -> 专属 Unix FastCGI -> PHP-FPM
+                           └-> Workerman WSS service (loopback)
 Application user -> SQLite/WAL + logs + encrypted backups
 ```
 
-Nginx 终止 TLS，HTTP 请求交给 PHP-FPM 的 `backend/public/index.php`。Nginx 必须在受控 TLS 配置中设置可信的 HTTPS FastCGI 参数。应用依据服务器配置判断 HTTPS，不依据客户端可写代理头。实时阶段的 Workerman 由 systemd 管理，监听 loopback，起步使用单权威 game worker。服务使用非 root 专用用户，数据库及密钥目录实行最小权限且位于 Web 根目录之外。
+外层 Nginx 终止 TLS，代理凭证用于鉴别进入独立网关的转发。外层根据连接写入客户端地址及 HTTPS 状态，网关只允许可信元数据进入 PHP。后端继续通过 `backend/public/index.php` 执行业务授权。Workerman 由 systemd 管理，监听 loopback，起步使用单权威 game worker。服务使用非 root 专用用户，数据库及密钥目录实行最小权限且位于 Web 根目录之外。
 
-正式目标是多项目共享的宝塔服务器。独立 FPM 服务和 Unix socket 权限划分本实例的访问边界。同 UID 的 Nginx 与其他 PHP 进程仍可获得同样的 socket 访问权限，完整跨站点隔离须以宿主实际身份和额外隔离约束为准。正式安装前核对各项边界，发现与预期不符时停止并报告。[Phase 4B 预检清单](OPERATIONS.md#phase-4b-共享服务器预检)
+正式目标是多项目共享的宝塔服务器。与其他 PHP 共享 UID 的外层 Nginx 可以连接网关的普通 HTTP socket。独立网关的专用 UID 才能直接连接 MetPoker FastCGI，且验证外层转发凭证。宿主实际身份、访问控制及进程隔离须在安装前核对，发现与预期不符时停止并报告。[Phase 4B 预检清单](OPERATIONS.md#phase-4b-共享服务器预检)
 
 ## 3. 配置与秘密
 
@@ -93,7 +93,7 @@ Phase 2A 由受控环境注入 `METPOKER_DB`、`METPOKER_KEY_FILE`、`METPOKER_O
 
 ## 4. 部署顺序与版本包
 
-在有 Python 3.12+、PHP、Composer 和 Node.js 的构建环境运行 `python3 deploy/build.py --ref <GitSHA> --out <输出目录>`，使用 Git 提交快照和锁文件生成生产 tar.gz、文件清单及外部 SHA-256 文件。隔离 Linux 工作流提供候选包下载。生产共享服务器使用各 Ubuntu 版本现有的 Python 3 运行安装工具。
+在有 Python 3.12+、PHP、Composer 和 Node.js 的构建环境运行 `python3 deploy/build.py --ref <GitSHA> --out <输出目录>`，使用 Git 提交快照和锁文件生成生产 tar.gz、文件清单及外部 SHA-256 文件。隔离 Linux 工作流提供候选包下载。生产共享服务器使用 Python 3.10+ 运行安装工具。
 
 1. 在预发布环境从锁文件构建前后端，运行测试、依赖审计和 secret scan，生成不可变发布包及校验和。
 2. 备份并验证数据库；进入维护/禁止开新手，等待进行中手安全结束。
