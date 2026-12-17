@@ -15,6 +15,11 @@ fpm=${METPOKER_TEST_FPM:-/usr/sbin/php-fpm8.2}
 nginx=${METPOKER_TEST_NGINX:-/usr/sbin/nginx}
 run() { sudo python3 "$operator" --base "$base" "$@"; }
 cleanup() {
+  result=$?
+  if (( result != 0 )); then
+    sudo journalctl --no-pager -n 70 -u metpoker-authority.service -u metpoker-fpm.service || true
+    sudo tail -20 "$directory/nginx.error.log" 2>/dev/null || true
+  fi
   if sudo test -f "$base/config/instance.json"; then
     run stop || true
     sudo systemctl stop metpoker-backup.timer || true
@@ -22,6 +27,14 @@ cleanup() {
   if sudo test -f "$directory/nginx.pid"; then sudo "$nginx" -p "$directory" -c "$directory/nginx.conf" -s quit || true; fi
 }
 trap cleanup EXIT
+
+resources() {
+  printf '=== Systemd resource observation %s ===\n' "$1"
+  sudo systemctl show metpoker-authority.service metpoker-fpm.service \
+    --property=Id,CPUUsageNSec,MemoryCurrent,MemoryPeak,MemoryHigh,MemoryMax,TasksCurrent,MainPID
+  sudo du -sk "$base/data" "$base/logs" "$base/backups" "$base/releases"
+  df -k "$base" | tail -1
+}
 
 mkdir "$directory/occupied"
 touch "$directory/occupied/foreign-file"
@@ -49,6 +62,7 @@ test ! -e "$base"
 
 printf '%s\n' "$password" | run "${args[@]}"
 run status
+resources post-install
 fingerprint() {
   sudo python3 - "$base/data/metpoker.sqlite" <<'PY'
 import hashlib, sqlite3, sys
@@ -104,6 +118,7 @@ if [[ ! -f $HOME/.pki/nssdb/cert9.db ]]; then certutil -N -d "sql:$HOME/.pki/nss
 certutil -A -d "sql:$HOME/.pki/nssdb" -n 'MetPoker disposable QA CA' -t 'C,,' -i "$directory/ca.crt"
 METPOKER_QA_PASSWORD="$password" node "$root/deploy/tests/native-browser.mjs"
 certutil -D -d "sql:$HOME/.pki/nssdb" -n 'MetPoker disposable QA CA'
+resources post-browser
 
 old_pid=$(sudo systemctl show metpoker-authority.service --property=MainPID --value)
 sudo systemctl kill --signal=KILL metpoker-authority.service
@@ -168,8 +183,7 @@ run restore "$backup" --activate RESTORE
 run doctor --web --ca-file "$directory/ca.crt"
 test "$key_before" = "$(sudo sha256sum "$base/data/app.key")"
 run logs | tail -20
-sudo systemctl show metpoker-authority.service metpoker-fpm.service \
-  --property=MemoryCurrent,MemoryPeak,TasksCurrent,MainPID
+resources post-restore
 sudo ss -ltnp 'sport = :18790 or sport = :18791'
 sudo du -sh "$base"
 echo 'Native deployment, update rollback, restart, and verified backup/restore passed.'

@@ -8,19 +8,25 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   linux-regression:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2
         with:
           php-version: '8.2'
           extensions: mbstring, openssl, pdo_sqlite, sqlite3, sodium, pcntl, posix
           tools: composer:v2
           coverage: none
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: npm
@@ -52,7 +58,7 @@ jobs:
           npm run build
           npx playwright install --with-deps chromium
           npm run e2e -- --retries=0
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: linux-regression-reports
@@ -62,14 +68,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
-      - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2
         with:
           php-version: '8.2'
           extensions: mbstring, openssl, pdo_sqlite, sqlite3, sodium, pcntl, posix
           tools: composer:v2
           coverage: none
-      - uses: actions/setup-node@v4
+          update: true
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: npm
@@ -81,8 +90,12 @@ jobs:
           php --ini
           command -v php
           sudo apt-get update -q
-          sudo apt-get install -y nginx php8.2-fpm libnss3-tools
-          sudo systemctl stop nginx php8.2-fpm
+          sudo apt-get install -y nginx libnss3-tools
+          sudo systemctl stop nginx
+          if systemctl cat php8.2-fpm.service >/dev/null 2>&1; then
+            sudo systemctl stop php8.2-fpm.service
+          fi
+          test -x /usr/sbin/php-fpm8.2
           /usr/sbin/php-fpm8.2 -v
           /usr/sbin/php-fpm8.2 -i | grep -E 'PHP Version|Configuration File|sqlite|mbstring|sodium|openssl'
           nginx -v
@@ -95,6 +108,7 @@ jobs:
           (cd "$(dirname "$package")" && sha256sum -c "$(basename "$package").sha256")
           python3 deploy/metpoker verify "$package" --sha256 "$(sha256sum "$package" | cut -d ' ' -f1)"
           python3 deploy/tests/archive-check.py "$package"
+          tar -xOf "$package" "metpoker-$GITHUB_SHA/manifest.json" > "$RUNNER_TEMP/metpoker-package/manifest.json"
           bash deploy/tests/native-smoke.sh "$package" | tee "$RUNNER_TEMP/native-smoke.log"
       - name: Real Nginx HTTPS, FPM, and WSS load and long run
         working-directory: backend
@@ -108,7 +122,7 @@ jobs:
           cat "$RUNNER_TEMP/load-360.json"
           taskset -c "$cpus" php tests/run-realtime-load.php --production-topology --seconds=1800 --min-actions=2500 > "$RUNNER_TEMP/load-1800.json"
           cat "$RUNNER_TEMP/load-1800.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: native-linux-evidence-${{ github.sha }}
@@ -116,8 +130,32 @@ jobs:
             ${{ runner.temp }}/native-smoke.log
             ${{ runner.temp }}/load-360.json
             ${{ runner.temp }}/load-1800.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success()
         with:
-          name: metpoker-candidate-${{ github.sha }}
+          name: metpoker-staged-${{ github.sha }}
           path: ${{ runner.temp }}/metpoker-package/*
+          retention-days: 3
+
+  accepted-candidate:
+    needs: [linux-regression, linux-native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: metpoker-staged-${{ github.sha }}
+          path: ${{ runner.temp }}/accepted-package
+      - name: Recheck the exact archive from the native acceptance job
+        working-directory: ${{ runner.temp }}/accepted-package
+        run: |
+          package="metpoker-$GITHUB_SHA.tar.gz"
+          sha256sum -c "$package.sha256"
+          tar -xOf "$package" "metpoker-$GITHUB_SHA/version.json" | jq -e --arg sha "$GITHUB_SHA" '.git == $sha'
+          tar -xOf "$package" "metpoker-$GITHUB_SHA/manifest.json" | cmp - manifest.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: metpoker-candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/accepted-package/*
+          retention-days: 90
+          if-no-files-found: error

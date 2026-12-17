@@ -108,10 +108,11 @@ final class RealtimeLoad
             $report['settled_formal_hands_before_shutdown'] = $settledDuringRun;
             $report['transport'] = $productionTopology ? 'nginx-https-fpm-wss' : 'loopback-http-ws';
             if ($productionTopology) {
-                foreach (['nginx', 'fpm', 'authority'] as $process) {
-                    $report['process_group_peak_rss_kib'][$process] = (int) file_get_contents($this->directory . '/rss-' . $process . '.txt');
+                $report['linux_resources'] = json_decode((string) file_get_contents($this->directory . '/load-resources.json'),
+                    true, flags: JSON_THROW_ON_ERROR);
+                if (array_diff(['nginx', 'fpm', 'authority'], array_keys($report['linux_resources']['process_groups'])) !== []) {
+                    throw new RuntimeException('Linux process resource samples are incomplete.');
                 }
-                $report['sqlite_peak_allocated_kib'] = (int) file_get_contents($this->directory . '/sqlite-peak-kib.txt');
             }
             if ($readDetails) {
                 $report['detail_latency_ms'] = self::percentiles($this->detailLatency);
@@ -138,6 +139,10 @@ final class RealtimeLoad
 
     private function printWorkerDiagnostics(): void
     {
+        $proxyLog = $this->directory . '/nginx-fpm.err';
+        if (is_file($proxyLog)) {
+            fwrite(STDERR, implode('', array_slice(file($proxyLog) ?: [], -20)));
+        }
         $errorFile = $this->directory . '/authority.err';
         if (is_file($errorFile)) {
             $lines = array_filter(file($errorFile), static fn (string $line): bool => str_starts_with($line, 'LOAD_TEST_FAILURE '));

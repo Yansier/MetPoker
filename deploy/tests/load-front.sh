@@ -67,7 +67,9 @@ printf 'env[METPOKER_ENV] = production\n' >> "$directory/fpm.conf"
 "$fpm" --nodaemonize --fpm-config "$directory/fpm.conf" &
 fpm_pid=$!
 nginx_pid=
+monitor_pid=
 cleanup() {
+  if [[ -n $monitor_pid ]]; then kill "$monitor_pid" 2>/dev/null || true; fi
   if [[ -n $nginx_pid ]]; then kill -QUIT "$nginx_pid" 2>/dev/null || true; fi
   kill -QUIT "$fpm_pid" 2>/dev/null || true
   wait || true
@@ -76,23 +78,7 @@ trap cleanup EXIT
 trap 'exit 0' TERM INT
 "$nginx" -p "$directory" -c "$directory/nginx.conf" &
 nginx_pid=$!
-authority_pid=
-while kill -0 "$nginx_pid" "$fpm_pid" 2>/dev/null; do
-  if [[ -z $authority_pid && -f ${METPOKER_DB}.realtime.pid ]]; then
-    authority_pid=$(cat "${METPOKER_DB}.realtime.pid")
-  fi
-  for pair in "nginx:$nginx_pid" "fpm:$fpm_pid" "authority:$authority_pid"; do
-    pid=${pair#*:}
-    [[ -z $pid ]] && continue
-    peak_file="$directory/rss-${pair%:*}.txt"
-    current=$(ps -eo pid=,ppid=,rss= | awk -v pid="$pid" '$1==pid || $2==pid { total+=$3 } END { print total+0 }')
-    old=$(cat "$peak_file" 2>/dev/null || echo 0)
-    if (( current > old )); then printf '%s\n' "$current" > "$peak_file"; fi
-  done
-  db_peak="$directory/sqlite-peak-kib.txt"
-  db_current=$(du -k -- "${METPOKER_DB}"* 2>/dev/null | awk '{ total+=$1 } END { print total+0 }') || true
-  db_old=$(cat "$db_peak" 2>/dev/null || echo 0)
-  if (( db_current > db_old )); then printf '%s\n' "$db_current" > "$db_peak"; fi
-  sleep 2 & wait $!
-done
+python3 "$root/deploy/tests/load-resources.py" "$directory" "$METPOKER_DB" "$fpm_pid" "$nginx_pid" &
+monitor_pid=$!
+wait -n "$nginx_pid" "$fpm_pid" "$monitor_pid"
 exit 1
