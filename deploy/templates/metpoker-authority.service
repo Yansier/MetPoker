@@ -1,0 +1,32 @@
+[Unit]
+Description=MetPoker authoritative game process
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@BASE@/current/backend
+EnvironmentFile=@BASE@/config/runtime.env
+ExecStart=@PHP@ @BASE@/current/backend/bin/realtime.php start
+ExecStop=@PYTHON@ @BASE@/current/deploy/metpoker unit-drain @PHP@ ${MAINPID}
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=75s
+UMask=0077
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=@BASE@/data @BASE@/logs
+NoNewPrivileges=true
+TasksMax=32
+LimitNOFILE=1024
+MemoryHigh=192M
+MemoryMax=320M
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
+
+[Install]
+WantedBy=multi-user.target

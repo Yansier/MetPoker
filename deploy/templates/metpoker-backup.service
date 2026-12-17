@@ -1,0 +1,10 @@
+[Unit]
+Description=Create and verify a MetPoker encrypted backup
+
+[Service]
+Type=oneshot
+ExecStart=@PYTHON@ @BASE@/current/deploy/metpoker --base @BASE@ backup
+TimeoutStartSec=15min
+Nice=10
+IOSchedulingClass=idle
+UMask=0077

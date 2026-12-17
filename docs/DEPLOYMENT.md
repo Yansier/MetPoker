@@ -1,8 +1,8 @@
 # 开发与部署规划
 
-本文记录 Phase 2A 本地运行和运维命令。Ubuntu 生产拓扑、实时服务及上线步骤仍为部署规划。
+本文记录开发配置及生产部署边界。Phase 4A 的宝塔安装、版本包及运维步骤见 [宝塔快速安装](DEPLOYMENT_QUICKSTART.md) 和 [单实例运维](OPERATIONS.md)。
 
-Phase 2B 的 Workerman 运行、桥接、WSS 选项和安全停机命令见 [实时运行说明](REALTIME.md)。HTTP 与客户端 WS 测试只绑定 localhost。Ubuntu/PHP-FPM、Nginx 实际部署和公网容量仍待环境验收。
+Workerman 运行、桥接、WSS 选项和安全停机命令见 [实时运行说明](REALTIME.md)。开发 HTTP 和 WS 测试只绑定 localhost。Ubuntu 生产拓扑和资源实测状态见 [Phase 4A 报告](reviews/PHASE_4A_REPORT.md)。
 
 ## 1. Windows 开发环境
 
@@ -89,7 +89,9 @@ Phase 2A 由受控环境注入 `METPOKER_DB`、`METPOKER_KEY_FILE`、`METPOKER_O
 
 生产配置使用 `METPOKER_ENV=production` 和精确的 HTTPS Origin。HTTP 启动校验迁移校验和及密钥，不自动执行迁移。数据库、密钥、日志、备份及恢复目标必须位于 Web 根目录外。访问控制、TLS 和 WSS 的上线验收按对应阶段执行。
 
-## 4. 部署步骤（规划）
+## 4. 部署顺序与版本包
+
+在有 Python 3.12+、PHP、Composer 和 Node.js 的构建环境运行 `python3 deploy/build.py --ref <GitSHA> --out <输出目录>`，使用 Git 提交快照和锁文件生成生产 tar.gz、文件清单及外部 SHA-256 文件。隔离 Linux 工作流提供候选包下载。生产共享服务器使用各 Ubuntu 版本现有的 Python 3 运行安装工具。
 
 1. 在预发布环境从锁文件构建前后端，运行测试、依赖审计和 secret scan，生成不可变发布包及校验和。
 2. 备份并验证数据库；进入维护/禁止开新手，等待进行中手安全结束。

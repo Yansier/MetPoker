@@ -1,0 +1,23 @@
+# 宝塔快速安装
+
+MetPoker 的正式域名计划为 `metpoker.xhimier.com`。安装包通过域名参数适配其他站点。以下命令面向实际获准部署时使用，Phase 4A 在隔离环境验证。
+
+1. 在宝塔创建独立网站并配置其 HTTPS 证书。复用已安装的 64 位 PHP 8.2+。确认宝塔 Nginx worker 用户、CLI 和 FPM 路径、监听端口与磁盘容量。选一个由 root 管理且未使用的应用目录，默认 `/opt/metpoker`。网站可用目录仅为 `/opt/metpoker/current/frontend/dist`。
+2. 下载经确认的 GitHub Actions 候选包和同名 `.sha256` 文件，上传到仅你可管理的目录。执行 `sha256sum -c metpoker-<SHA>.tar.gz.sha256`，通过后解压。候选包含前端、PHP 生产依赖及维护工具。
+3. 通过 SSH 在已校验的解压目录运行以下安装命令。使用现有 PHP，BaoTa 路径以实际预检为准。终端提示输入首管理员登录名、昵称和不回显的初始密码。首次安装生成新库、新密钥及默认机器人。
+
+   ```bash
+   sudo python3 deploy/metpoker install ../metpoker-<SHA>.tar.gz \
+     --sha256 <经核对的SHA256> --domain metpoker.xhimier.com \
+     --php /www/server/php/82/bin/php --fpm /www/server/php/82/sbin/php-fpm \
+     --nginx-user www
+   ```
+
+4. 在**该网站的 HTTPS `server` 块**接入 `include /opt/metpoker/nginx-site.conf;`，保留本站证书、TLS 及 ACME 配置。本站原有 `root`、`index`、日志、PHP include、`location /` 若与片段重复，先在宝塔保存本站备份，再替换重复的本站行。执行现有宝塔 Nginx 的 `nginx -t`，成功后由面板平滑重载。失败时撤回此次本站修改，复检后重载。
+5. 运行以下检查，然后在浏览器使用刚创建的管理员账号登录。数据与试玩环境独立，当前正在使用的其他站点沿用原服务。
+
+   ```bash
+   sudo python3 /opt/metpoker/current/deploy/metpoker doctor --web
+   ```
+
+如需换内部端口，安装时传入 `--ws-port` 和 `--ipc-port`，默认 18790、18791。已有真实实例继续使用自己的配置及凭证，重复安装同一版本会核验状态。[运维、备份和回退](OPERATIONS.md)

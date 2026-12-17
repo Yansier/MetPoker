@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+[[ ${GITHUB_ACTIONS:-} == true || ${METPOKER_DISPOSABLE_LINUX:-} == 1 ]] || { echo 'Disposable Linux only'; exit 2; }
+package=$(realpath "$1")
+root=$(cd "$(dirname "$0")/../.." && pwd)
+directory=$(mktemp -d)
+base=/opt/metpoker-4a-$(basename "$directory" | tr -cd '[:alnum:]')
+operator="$root/deploy/metpoker"
+domain=metpoker.test
+password=$(openssl rand -hex 16)
+digest=$(sha256sum "$package" | cut -d ' ' -f1)
+php=$(command -v php)
+fpm=${METPOKER_TEST_FPM:-/usr/sbin/php-fpm8.2}
+nginx=${METPOKER_TEST_NGINX:-/usr/sbin/nginx}
+run() { sudo python3 "$operator" --base "$base" "$@"; }
+cleanup() {
+  if sudo test -f "$base/config/instance.json"; then
+    run stop || true
+    sudo systemctl stop metpoker-backup.timer || true
+  fi
+  if sudo test -f "$directory/nginx.pid"; then sudo "$nginx" -p "$directory" -c "$directory/nginx.conf" -s quit || true; fi
+}
+trap cleanup EXIT
+
+mkdir "$directory/occupied"
+touch "$directory/occupied/foreign-file"
+if sudo python3 "$operator" --base "$directory/occupied" install "$package" --sha256 "$digest" \
+    --domain "$domain" --nginx-user www-data --php "$php" --fpm "$fpm"; then
+  echo 'Existing foreign directory was accepted'; exit 1
+fi
+test -f "$directory/occupied/foreign-file"
+if run install "$package" --sha256 "$(printf '0%.0s' {1..64})" --domain "$domain"; then
+  echo 'Wrong checksum was accepted'; exit 1
+fi
+if run install "$package" --sha256 "$digest" --domain 'https://bad.test' --nginx-user www-data; then
+  echo 'Wrong domain was accepted'; exit 1
+fi
+args=(install "$package" --sha256 "$digest" --domain "$domain" --nginx-user www-data --php "$php" --fpm "$fpm" --admin ci_admin --nickname 'QA operator' --password-stdin)
+python3 -m http.server --bind 127.0.0.1 18790 >"$directory/conflict.log" 2>&1 &
+conflict=$!
+for ((i=0; i<30; ++i)); do ss -Hltn 'sport = :18790' | grep -q LISTEN && break; sleep 0.1; done
+if printf '%s\n' "$password" | run "${args[@]}"; then
+  kill "$conflict"; echo 'Occupied WS port was accepted'; exit 1
+fi
+kill "$conflict"
+wait "$conflict" || true
+test ! -e "$base"
+
+printf '%s\n' "$password" | run "${args[@]}"
+run status
+fingerprint() {
+  sudo python3 - "$base/data/metpoker.sqlite" <<'PY'
+import hashlib, sqlite3, sys
+with sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True) as db:
+    rows = [db.execute('SELECT * FROM ' + table + ' ORDER BY 1').fetchall()
+            for table in ('accounts', 'players', 'wallets', 'ledger_transactions')]
+    assert len(rows[0]) == 1 and len(rows[1]) == 13
+    print(hashlib.sha256(repr(rows).encode()).hexdigest())
+PY
+}
+before=$(fingerprint)
+key_before=$(sudo sha256sum "$base/data/app.key")
+run "${args[@]}" </dev/null
+test "$before" = "$(fingerprint)"
+test "$key_before" = "$(sudo sha256sum "$base/data/app.key")"
+echo 'Fresh and repeated installation preserve the initial key, accounts and issuance.'
+
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=MetPoker QA CA' \
+    -keyout "$directory/ca.key" -out "$directory/ca.crt" >/dev/null 2>&1
+openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$domain" \
+    -keyout "$directory/site.key" -out "$directory/site.csr" >/dev/null 2>&1
+printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$domain" > "$directory/site.ext"
+openssl x509 -req -in "$directory/site.csr" -CA "$directory/ca.crt" -CAkey "$directory/ca.key" -CAcreateserial \
+    -out "$directory/site.crt" -days 1 -extfile "$directory/site.ext" >/dev/null 2>&1
+cat > "$directory/nginx.conf" <<EOF
+user www-data;
+worker_processes 1;
+pid $directory/nginx.pid;
+error_log $directory/nginx.error.log warn;
+events { worker_connections 256; }
+http {
+    include /etc/nginx/mime.types;
+    server {
+        listen 127.0.0.1:443 ssl;
+        server_name $domain;
+        ssl_certificate $directory/site.crt;
+        ssl_certificate_key $directory/site.key;
+        include $base/nginx-site.conf;
+    }
+}
+EOF
+sudo "$nginx" -t -p "$directory" -c "$directory/nginx.conf"
+sudo "$nginx" -p "$directory" -c "$directory/nginx.conf"
+run doctor --web --ca-file "$directory/ca.crt"
+for path in /.env /index.php /backend/public/index.php /database/migrations /data/metpoker.sqlite /app.key; do
+  status=$(curl --silent --show-error --cacert "$directory/ca.crt" --resolve "$domain:443:127.0.0.1" \
+    --output "$directory/path-response" --write-out '%{http_code}' "https://$domain$path")
+  if [[ $status != 404 ]]; then grep -q '<div id="app">' "$directory/path-response"; fi
+done
+
+mkdir -p "$HOME/.pki/nssdb"
+if [[ ! -f $HOME/.pki/nssdb/cert9.db ]]; then certutil -N -d "sql:$HOME/.pki/nssdb" --empty-password; fi
+certutil -A -d "sql:$HOME/.pki/nssdb" -n 'MetPoker disposable QA CA' -t 'C,,' -i "$directory/ca.crt"
+METPOKER_QA_PASSWORD="$password" node "$root/deploy/tests/native-browser.mjs"
+certutil -D -d "sql:$HOME/.pki/nssdb" -n 'MetPoker disposable QA CA'
+
+old_pid=$(sudo systemctl show metpoker-authority.service --property=MainPID --value)
+sudo systemctl kill --signal=KILL metpoker-authority.service
+for ((i=0; i<60; ++i)); do
+  new_pid=$(sudo systemctl show metpoker-authority.service --property=MainPID --value)
+  if [[ $new_pid != 0 && $new_pid != "$old_pid" ]] && run status; then break; fi
+  sleep 0.5
+done
+test "$old_pid" != "$new_pid"
+run doctor --web --ca-file "$directory/ca.crt"
+sudo python3 - "$base/data/metpoker.sqlite" <<'PY'
+import sqlite3, sys
+with sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True) as db:
+    assert db.execute('SELECT coalesce(sum(balance),0) FROM table_escrows').fetchone()[0] == 0
+    assert db.execute("SELECT count(*) FROM rooms WHERE status <> 'closed'").fetchone()[0] == 0
+PY
+echo 'Forced authority exit recovered the real escrow and restarted under systemd.'
+
+# The two candidates below only exist inside this disposable runner.
+python3 - "$root" "$package" "$directory" <<'PY'
+import hashlib, json, pathlib, runpy, sys, tarfile, tempfile
+root, original, directory = map(pathlib.Path, sys.argv[1:])
+archive = runpy.run_path(str(root / 'deploy/build.py'))['archive']
+for label in ('updated', 'broken'):
+    with tempfile.TemporaryDirectory() as work:
+        with tarfile.open(original) as source:
+            source.extractall(work, filter='data')
+        stage = next(pathlib.Path(work).iterdir())
+        git = hashlib.sha1((stage.name + label).encode()).hexdigest()
+        (stage / 'manifest.json').unlink()
+        (stage / 'version.json').write_text(json.dumps({'format': 1, 'git': git}) + '\n')
+        if label == 'broken':
+            (stage / 'backend/public/index.php').write_text('<?php http_response_code(503);')
+        archive(stage, directory / (label + '.tar.gz'), git, 0)
+PY
+
+before=$(fingerprint)
+version=$(basename "$(readlink "$base/current")")
+file="$directory/updated.tar.gz"
+run update "$file" --sha256 "$(sha256sum "$file" | cut -d ' ' -f1)" --ca-file "$directory/ca.crt"
+run doctor --web --ca-file "$directory/ca.crt"
+test "$before" = "$(fingerprint)"
+test "$version" != "$(basename "$(readlink "$base/current")")"
+run rollback "$version" --ca-file "$directory/ca.crt"
+test "$before" = "$(fingerprint)"
+file="$directory/broken.tar.gz"
+if run update "$file" --sha256 "$(sha256sum "$file" | cut -d ' ' -f1)" --ca-file "$directory/ca.crt"; then
+  echo 'Unhealthy FPM candidate was accepted'; exit 1
+fi
+test -f "$base/maintenance"
+test "$version" = "$(basename "$(readlink "$base/current")")"
+run start
+run doctor --web --ca-file "$directory/ca.crt"
+run restart
+test "$before" = "$(fingerprint)"
+
+run backup-policy --at 03:40 --retention 7
+run backup
+backup=$(sudo find "$base/backups" -maxdepth 1 -type f -name '*.mpbk' | sort | tail -1)
+run restore "$backup"
+run restore "$backup" --activate RESTORE
+run doctor --web --ca-file "$directory/ca.crt"
+test "$key_before" = "$(sudo sha256sum "$base/data/app.key")"
+run logs | tail -20
+sudo systemctl show metpoker-authority.service metpoker-fpm.service \
+  --property=MemoryCurrent,MemoryPeak,TasksCurrent,MainPID
+sudo ss -ltnp 'sport = :18790 or sport = :18791'
+sudo du -sh "$base"
+echo 'Native deployment, update rollback, restart, and verified backup/restore passed.'

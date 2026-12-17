@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MetPoker\Tests\Integration;
 
 use MetPoker\Application\ApplicationError;
+use MetPoker\Application\Persistence\Clock;
 use MetPoker\Application\Realtime\Recovery;
 use MetPoker\Domain\Poker\Betting\ActionType;
 use MetPoker\Domain\Poker\Game\PokerHand;
@@ -109,6 +110,39 @@ final class PhaseTwoStorageTest extends TestCase
         unset($foreignStore);
         $this->expectException(\LogicException::class);
         (new MigrationRunner($unknown, Services::migrationDirectory(), $clock))->rollbackForTests();
+    }
+
+    public function testSlowInitializationBelongsToOfflineConnectionWithoutAnotherWriter(): void
+    {
+        $offline = SqliteStore::temporary($this->directory);
+        $path = $offline->path;
+        $offline->close();
+        $clock = new class implements Clock {
+            public function now(): int
+            {
+                usleep(120_000);
+                return 1_850_000_000;
+            }
+        };
+        $realtime = SqliteStore::open($path, realtime: true);
+        try {
+            (new MigrationRunner($realtime, Services::migrationDirectory(), $clock))->migrate();
+            self::fail('The migration exceeds the realtime write deadline even without a second writer.');
+        } catch (ApplicationError $error) {
+            self::assertSame('DATABASE_BUSY', $error->errorCode);
+        } finally {
+            $realtime->close();
+        }
+        $offline = SqliteStore::open($path);
+        $runner = new MigrationRunner($offline, Services::migrationDirectory(), $clock);
+        self::assertNotContains(true, array_column($runner->status(), 'applied'));
+        self::assertNotContains(false, array_column($runner->migrate(), 'applied'));
+        $runner->verify();
+        $offline->close();
+        $realtime = SqliteStore::open($path, realtime: true);
+        (new MigrationRunner($realtime, Services::migrationDirectory(), $clock))->verify();
+        self::assertSame(['timeout' => 5], $realtime->one('PRAGMA busy_timeout'));
+        $realtime->close();
     }
 
     public function testBusyBudgetIncludesNativeTimeoutAndAllowsRetry(): void

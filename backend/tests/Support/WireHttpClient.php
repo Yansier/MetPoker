@@ -12,7 +12,7 @@ final class WireHttpClient
     public readonly string $origin;
     private array $cookies = [];
 
-    public function __construct(private readonly int $port, ?string $origin = null)
+    public function __construct(private readonly int $port, ?string $origin = null, private readonly ?string $caFile = null)
     {
         $this->origin = $origin ?? 'http://127.0.0.1:' . $port;
     }
@@ -35,7 +35,11 @@ final class WireHttpClient
         if (str_starts_with($path, '/api/v1/')) {
             $path = substr($path, strlen('/api/v1'));
         }
-        $socket = @stream_socket_client('tcp://127.0.0.1:' . $this->port, timeout: 1.0);
+        $context = $this->caFile === null ? stream_context_create() : stream_context_create(['ssl' => [
+            'cafile' => $this->caFile, 'verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => 'localhost',
+        ]]);
+        $scheme = $this->caFile === null ? 'tcp' : 'tls';
+        $socket = @stream_socket_client($scheme . '://127.0.0.1:' . $this->port, timeout: 1.0, context: $context);
         if (!is_resource($socket)) {
             throw new \RuntimeException('HTTP listener did not respond.');
         }

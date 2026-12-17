@@ -1,0 +1,30 @@
+[Unit]
+Description=MetPoker isolated PHP-FPM pool
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=exec
+RuntimeDirectory=metpoker-fpm
+RuntimeDirectoryMode=0755
+ExecStart=@FPM@ --nodaemonize --fpm-config @BASE@/config/fpm.conf
+KillSignal=SIGQUIT
+KillMode=mixed
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=30s
+UMask=0077
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=@BASE@/data @BASE@/logs /run/metpoker-fpm
+NoNewPrivileges=true
+TasksMax=32
+MemoryHigh=512M
+MemoryMax=768M
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
+
+[Install]
+WantedBy=multi-user.target

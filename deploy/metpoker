@@ -1,0 +1,714 @@
+#!/usr/bin/env python3
+"""Install and maintain the single native MetPoker instance on this host."""
+
+import argparse
+import base64
+from contextlib import contextmanager
+import datetime as dt
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import secrets
+import shutil
+import socket
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import warnings
+
+if sys.platform.startswith('linux'):
+    import fcntl
+    import grp
+    import pwd
+
+
+AUTHORITY = 'metpoker-authority.service'
+FPM = 'metpoker-fpm.service'
+TIMER = 'metpoker-backup.timer'
+UNITS = (AUTHORITY, FPM, 'metpoker-backup.service', TIMER)
+SYSTEMD = Path('/etc/systemd/system')
+FPM_SOCKET = Path('/run/metpoker-fpm/http.sock')
+SHA = re.compile(r'[0-9a-f]{40}\Z')
+SUM = re.compile(r'[0-9a-f]{64}\Z')
+HOST = re.compile(r'(?=.{4,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z')
+USER = re.compile(r'[a-z_][a-z0-9_-]{0,30}\Z')
+PATH = re.compile(r'/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\Z')
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def command(*arguments, data=None, env=None, timeout=120, ok=True):
+    result = subprocess.run([str(arg) for arg in arguments], input=data, capture_output=True,
+                            env=env, timeout=timeout, check=False)
+    if ok and result.returncode:
+        detail = result.stderr.decode(errors='replace').strip()[:900]
+        raise RuntimeError(f'{Path(arguments[0]).name} 失败（{result.returncode}） {detail}')
+    return result
+
+
+def hash_file(path):
+    with path.open('rb') as stream:
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def atomic(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(data if isinstance(data, bytes) else data.encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def manifest(directory):
+    version = json.loads((directory / 'version.json').read_text())
+    recorded = json.loads((directory / 'manifest.json').read_text())
+    require(version['format'] == 1 and SHA.fullmatch(version['git']), '部署包版本无效。')
+    files = {file.relative_to(directory).as_posix(): file for file in directory.rglob('*') if file.is_file()}
+    files.pop('manifest.json')
+    require(set(files) == set(recorded), '部署包清单与文件不符。')
+    require(all(not file.is_symlink() and hash_file(file) == recorded[name] for name, file in files.items()),
+            '部署包文件校验失败。')
+    require({'version.json', 'frontend/dist/index.html', 'backend/vendor/autoload.php', 'deploy/metpoker'} <= set(files),
+            '部署包缺少运行文件。')
+    return version['git']
+
+
+def unpack(archive, checksum, target):
+    require(SUM.fullmatch(checksum) and hash_file(archive) == checksum, '部署包 SHA-256 不匹配。')
+    seen, root, bytes_read = set(), None, 0
+    with tarfile.open(archive, 'r:gz') as bundle:
+        for entry in bundle:
+            path = PurePosixPath(entry.name)
+            require(len(path.parts) > 1 and not path.is_absolute()
+                    and all(re.fullmatch(r'[A-Za-z0-9._@+~-]+', part) and part not in ('.', '..') for part in path.parts)
+                    and (entry.isfile() or entry.isdir()),
+                    '部署包包含不支持的路径或类型。')
+            top, *parts = path.parts
+            root = root or top
+            require(root == top and top.startswith('metpoker-') and SHA.fullmatch(top[9:]), '部署包布局无效。')
+            relative = '/'.join(parts)
+            require(relative not in seen and len(seen) < 20_000, '部署包路径重复或文件过多。')
+            seen.add(relative)
+            output = target.joinpath(*parts)
+            if entry.isdir():
+                output.mkdir(parents=True, exist_ok=True, mode=0o755)
+                continue
+            bytes_read += entry.size
+            require(bytes_read <= 256 * 1024 * 1024, '部署包解压大小超限。')
+            output.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+            with bundle.extractfile(entry) as source, output.open('xb') as stream:
+                shutil.copyfileobj(source, stream)
+            output.chmod(0o755 if relative == 'deploy/metpoker' else 0o644)
+    revision = manifest(target)
+    require(root == 'metpoker-' + revision, '包目录与版本标识不一致。')
+    return revision
+
+
+def systemctl(*args, **kwargs):
+    return command('systemctl', *args, **kwargs)
+
+
+def active(unit):
+    return systemctl('is-active', '--quiet', unit, ok=False).returncode == 0
+
+
+def wait_for(operation, message, seconds=30):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if operation():
+            return
+        time.sleep(0.25)
+    raise RuntimeError(message)
+
+
+def free_user(name):
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        return
+    raise RuntimeError('运行用户名已存在，请为本站选择未使用的专用系统账号。')
+
+
+def render(template, values):
+    return re.sub(r'@([A-Z_]+)@', lambda match: values[match[1]], template.read_text(encoding='utf-8'))
+
+
+def php_probe(php):
+    probe = '''
+    foreach (["pdo_sqlite","sqlite3","mbstring","openssl","sodium","pcntl","posix"] as $extension) {
+        if (!extension_loaded($extension)) { fwrite(STDERR, "Missing extension: $extension\\n"); exit(1); }
+    }
+    if (PHP_INT_SIZE !== 8 || PHP_VERSION_ID < 80200) exit(2);
+    $db = new PDO("sqlite::memory:"); $db->exec("CREATE TABLE test (n INTEGER) STRICT");
+    $db->beginTransaction(); $db->exec("INSERT INTO test VALUES (1)"); $db->rollBack();
+    if ($db->query("SELECT count(*) FROM test")->fetchColumn() !== 0) exit(3);
+    echo json_encode(["php" => PHP_VERSION, "bits"=>PHP_INT_SIZE * 8,"sqlite"=>SQLite3::version()["versionString"],
+                      "ini"=>php_ini_loaded_file()]);
+    '''
+    return json.loads(command(php, '-r', probe).stdout)
+
+
+def canonical(value):
+    path = Path(value)
+    require(PATH.fullmatch(str(path)) and path == path.resolve(), '需要无符号链接、无空格的绝对实例路径。')
+    return path
+
+
+def calendar(clock, retention):
+    require(re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', clock) and 2 <= retention <= 90,
+            '备份时间须为 HH:MM，保留天数须为 2 至 90 天。')
+    return '*-*-* ' + clock + ':00'
+
+
+def preflight(config, base, idle=False):
+    require(Path('/run/systemd/system').is_dir(), '需要正在运行的 systemd。')
+    for tool in ('systemctl', 'runuser', 'ss'):
+        require(shutil.which(tool), f'缺少命令 {tool}。')
+    installed = php_probe(config['php'])
+    fpm = command(config['fpm'], '-v').stdout.decode()
+    require(re.search(r'^PHP ' + re.escape('.'.join(installed['php'].split('.')[:2])) + r'\.', fpm), 'PHP CLI 与 FPM 主次版本须一致。')
+    memory = re.search(r'^MemAvailable:\s+(\d+)', Path('/proc/meminfo').read_text(), re.M)
+    require(memory and int(memory[1]) >= 768 * 1024, '可用内存不足 768 MiB，请在共享服务器上先确认容量。')
+    require(shutil.disk_usage(base if base.exists() else base.parent).free >= 1024 ** 3, '实例文件系统可用空间不足 1 GiB。')
+    if idle:
+        listeners = command('ss', '-H', '-ltn').stdout.decode().splitlines()
+        for port in (config['ws'], config['ipc']):
+            require(not any(fields[3].endswith(f':{port}') for row in listeners if len(fields := row.split()) >= 4),
+                    f'本地 TCP 端口 {port} 已被监听。')
+        require(not FPM_SOCKET.exists(), 'MetPoker FPM socket 已存在，请确认实例归属。')
+    return installed
+
+
+def drain_unit(php, pid):
+    if not pid or not pid.isdecimal() or int(pid) < 2:
+        return
+    command(php, str(Path(__file__).resolve().parents[1] / 'backend/bin/realtime.php'), 'drain',
+            timeout=5, ok=False)
+    wait_for(lambda: not Path('/proc', pid).exists(), '权威进程未在限定时间内排空。', 65)
+
+
+def fastcgi_check(index):
+    def record(kind, data):
+        return struct.pack('!BBHHBB', 1, kind, 1, len(data), 0, 0) + data
+
+    def length(size):
+        return bytes([size]) if size < 128 else struct.pack('!I', size | 0x80000000)
+
+    fields = {'SCRIPT_FILENAME': str(index), 'SCRIPT_NAME': '/index.php', 'REQUEST_URI': '/api/v1/auth/me',
+              'REQUEST_METHOD': 'GET', 'HTTPS': 'on', 'SERVER_PROTOCOL': 'HTTP/1.1',
+              'REMOTE_ADDR': '127.0.0.1', 'REDIRECT_STATUS': '200'}
+    parameters = b''
+    for key, value in fields.items():
+        name, text = key.encode(), value.encode()
+        parameters += length(len(name)) + length(len(text)) + name + text
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+        stream.settimeout(3)
+        stream.connect(str(FPM_SOCKET))
+        stream.sendall(record(1, b'\x00\x01' + bytes(6)) + record(4, parameters) + record(4, b'') + record(5, b''))
+        with stream.makefile('rb') as response:
+            output = b''
+            while len(output) < 16_384:
+                header = response.read(8)
+                if len(header) != 8:
+                    break
+                _, kind, _, count, padding, _ = struct.unpack('!BBHHBB', header)
+                payload = response.read(count)
+                response.read(padding)
+                if kind == 6:
+                    output += payload
+                elif kind == 3:
+                    break
+    require(b'Status: 401' in output and b'"AUTH_REQUIRED"' in output, '独立 PHP-FPM 的应用探针失败。')
+
+
+class Instance:
+    def __init__(self, base):
+        self.base = base
+        self.config = base / 'config'
+        self.info = self.config / 'instance.json'
+        self.current = base / 'current'
+        self.releases = base / 'releases'
+        self.data = base / 'data'
+        self.database = self.data / 'metpoker.sqlite'
+        self.backups = base / 'backups'
+        self.logs = base / 'logs'
+        self.maintenance = base / 'maintenance'
+        self.settings = None
+
+    @contextmanager
+    def operation(self, action):
+        mutations = {'install', 'start', 'stop', 'restart', 'backup', 'backup-policy', 'update', 'rollback', 'restore'}
+        with (self.config / 'operations.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            outcome = 'failed'
+            try:
+                yield
+                outcome = 'ok'
+            finally:
+                if action in mutations:
+                    log = self.config / 'operations.jsonl'
+                    if log.exists() and log.stat().st_size >= 256 * 1024:
+                        os.replace(log, log.with_suffix('.previous.jsonl'))
+                    with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600), 'a') as stream:
+                        revision = self.current.resolve().name if self.current.is_symlink() else None
+                        stream.write(json.dumps({'time': dt.datetime.now(dt.timezone.utc).isoformat(),
+                                                 'action': action, 'outcome': outcome, 'revision': revision}) + '\n')
+
+    def initialize_directory(self):
+        require(self.base.parent.is_dir() and self.base.parent.stat().st_uid == 0
+                and not self.base.parent.stat().st_mode & 0o022, '实例父目录须由 root 管理。')
+        if not self.base.exists():
+            self.base.mkdir(mode=0o755)
+        require(self.base.is_dir() and self.base.stat().st_uid == 0 and not self.base.stat().st_mode & 0o022,
+                '实例目录须由 root 管理。')
+        require(self.info.is_file() or not any(self.base.iterdir()), '实例目录已存在且没有 MetPoker 标记。')
+        self.config.mkdir(mode=0o700, exist_ok=True)
+        self.releases.mkdir(mode=0o755, exist_ok=True)
+
+    def read(self):
+        require(self.info.is_file() and not self.info.is_symlink(), '未找到该 MetPoker 实例。')
+        self.settings = json.loads(self.info.read_text())
+        require(self.settings.get('instance') == str(self.base), '实例标记与目录不一致。')
+
+    def environment(self, database=None):
+        return {'METPOKER_DB': str(database or self.database), 'METPOKER_KEY_FILE': str(self.data / 'app.key'),
+                'METPOKER_KEY_ID': 'v1', 'METPOKER_ENV': 'production', 'METPOKER_ORIGIN': 'https://' + self.settings['domain'],
+                'METPOKER_WS_PORT': str(self.settings['ws']), 'METPOKER_IPC_PORT': str(self.settings['ipc']),
+                'METPOKER_WS_TLS_TERMINATED': '1', 'METPOKER_REALTIME_LOG': str(self.logs / 'authority.log')}
+
+    def php(self, entry, *args, release=None, database=None, data=None, ok=True, timeout=120):
+        return command('runuser', '-u', self.settings['user'], '--', 'env', '-i', 'PATH=/usr/bin:/bin',
+                       *(f'{k}={v}' for k, v in self.environment(database).items()), self.settings['php'],
+                       (release or self.current) / 'backend/bin' / (entry + '.php'), *args,
+                       data=data, ok=ok, timeout=timeout)
+
+    def cli(self, *args, **kwargs):
+        return json.loads(self.php('metpoker', *args, **kwargs).stdout)
+
+    def own(self, path):
+        target = self.config / path
+        link = SYSTEMD / path
+        require(not link.exists() and not link.is_symlink() or link.is_symlink() and link.readlink() == target,
+                f'已存在其他 systemd 配置 {path}。')
+        alternate = systemctl('show', '--property=FragmentPath', '--value', path, ok=False).stdout.decode().strip()
+        require(not alternate or Path(alternate).resolve() == target.resolve(), f'服务名 {path} 已被占用。')
+        return link, target
+
+    def prepare_files(self):
+        user = pwd.getpwnam(self.settings['user'])
+        for directory in (self.data, self.backups, self.logs):
+            if not directory.exists():
+                directory.mkdir(mode=0o700)
+                os.chown(directory, user.pw_uid, user.pw_gid)
+            require(not directory.is_symlink() and directory.stat().st_uid == user.pw_uid
+                    and not directory.stat().st_mode & 0o077, '实例私有目录权限异常。')
+        nginx = pwd.getpwnam(self.settings['nginx_user'])
+        environment = self.environment()
+        values = {'BASE': str(self.base), 'PYTHON': sys.executable, 'PHP': self.settings['php'], 'FPM': self.settings['fpm'],
+                  'WS': str(self.settings['ws']), 'USER': user.pw_name, 'GROUP': grp.getgrgid(user.pw_gid).gr_name,
+                  'NGINX_USER': nginx.pw_name, 'NGINX_GROUP': grp.getgrgid(nginx.pw_gid).gr_name,
+                  'SCHEDULE': self.settings['schedule'], 'FPM_ENV': '\n'.join(f'env[{k}] = {v}' for k, v in environment.items())}
+        templates = self.current / 'deploy/templates'
+        atomic(self.config / 'runtime.env', '\n'.join(f'{k}={v}' for k, v in environment.items()) + '\n')
+        atomic(self.config / 'fpm.conf', render(templates / 'fpm.conf', values))
+        atomic(self.base / 'nginx-site.conf', render(templates / 'nginx.conf', values), 0o644)
+        config = self.config / 'fpm.conf'
+        command(self.settings['fpm'], '--test', '--fpm-config', config)
+        for service in UNITS:
+            link, target = self.own(service)
+            atomic(target, render(templates / service, values), 0o644)
+            if not link.is_symlink():
+                link.symlink_to(target)
+        systemctl('daemon-reload')
+
+    def stage(self, args):
+        with tempfile.TemporaryDirectory(prefix='.stage-', dir=self.releases) as temporary:
+            staging = Path(temporary) / 'package'
+            staging.mkdir(mode=0o755)
+            revision = unpack(args.package, args.sha256, staging)
+            candidate = self.releases / revision
+            if candidate.exists():
+                require(manifest(candidate) == revision and hash_file(candidate / 'manifest.json') == hash_file(staging / 'manifest.json'),
+                        '同一 Git 版本已有不同内容。')
+            else:
+                os.rename(staging, candidate)
+        return candidate
+
+    def select(self, release):
+        pending = self.base / ('.current-' + secrets.token_hex(8))
+        pending.symlink_to(Path('releases') / release.name)
+        try:
+            os.replace(pending, self.current)
+        finally:
+            pending.unlink(missing_ok=True)
+
+    def ledger(self, **kwargs):
+        return self.cli('ledger:verify', **kwargs)
+
+    def start(self):
+        self.cli('db:verify')
+        systemctl('start', FPM)
+        wait_for(FPM_SOCKET.exists, 'PHP-FPM socket 未就绪。')
+        fastcgi_check(self.current / 'backend/public/index.php')
+        systemctl('start', AUTHORITY)
+
+        def ready():
+            result = self.php('realtime', 'status', ok=False, timeout=5)
+            return result.returncode == 0 and json.loads(result.stdout)['ready'] is True and active(AUTHORITY)
+
+        wait_for(ready, '权威进程未就绪，请检查日志。')
+        print(json.dumps(self.ledger()))
+
+    def stop(self):
+        self.maintenance.touch(mode=0o644, exist_ok=True)
+        if active(AUTHORITY):
+            self.php('realtime', 'drain', timeout=5)
+            wait_for(lambda: not active(AUTHORITY), '安全排空超时，维护状态已保留。', 65)
+        systemctl('stop', AUTHORITY, FPM)
+        require(not active(AUTHORITY) and not active(FPM), '实例服务仍在运行。')
+
+    def check_web(self, ca=None):
+        host = self.settings['domain']
+        context = ssl.create_default_context(cafile=ca)
+
+        def request(path, extra=''):
+            with socket.create_connection(('127.0.0.1', 443), timeout=5) as raw:
+                with context.wrap_socket(raw, server_hostname=host) as tls:
+                    tls.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n'.encode())
+                    return tls.makefile('rb').readline(1024).decode('ascii')
+
+        require(' 200 ' in request('/profile/account', 'Connection: close\r\n'), '前端子路由未正确返回。')
+        require(' 401 ' in request('/api/v1/auth/me', 'Connection: close\r\n'), 'HTTPS API 未正确返回。')
+        upgrade = f'Origin: https://{host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
+        upgrade += 'Sec-WebSocket-Key: ' + base64.b64encode(secrets.token_bytes(16)).decode() + '\r\n'
+        require(' 101 ' in request('/ws', upgrade), 'WSS 握手失败。')
+        print('HTTPS、前端子路由、API 和 WSS 正常。')
+
+    def backup(self, release=None, rotate=True):
+        size = sum(file.stat().st_size for file in self.data.glob('metpoker.sqlite*') if file.is_file())
+        require(shutil.disk_usage(self.data).free >= size * 4 + 128 * 1024 ** 2, '加密备份及隔离核验的磁盘空间不足。')
+        name = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(4)
+        output = self.backups / (name + '.mpbk')
+        pending = self.backups / ('.' + output.name)
+        self.cli('backup:create', pending, timeout=600)
+        try:
+            scratch = self.backups / ('.verify-' + name + '.sqlite')
+            try:
+                self.restore_copy(pending, scratch, release=release)
+            finally:
+                for suffix in ('', '-shm', '-wal', '-journal'):
+                    Path(str(scratch) + suffix).unlink(missing_ok=True)
+            os.replace(pending, output)
+        finally:
+            pending.unlink(missing_ok=True)
+        atomic(Path(str(output) + '.sha256'), f'{hash_file(output)}  {output.name}\n')
+        if rotate:
+            self.rotate_backups()
+        print('已验证加密备份 ' + str(output))
+        return output
+
+    def rotate_backups(self):
+        backups = sorted((file for file in self.backups.iterdir()
+                          if re.fullmatch(r'\d{8}T\d{6}Z-[a-f0-9]{8}\.mpbk', file.name)), reverse=True)
+        cutoff = time.time() - self.settings['retention'] * 86400
+        for index, file in enumerate(backups):
+            receipt = Path(str(file) + '.sha256')
+            if receipt.is_file() and index >= 2 and (index >= 14 or file.stat().st_mtime < cutoff):
+                file.unlink()
+                receipt.unlink()
+
+    def backup_policy(self, args):
+        schedule = calendar(args.at, args.retention)
+        _, timer = self.own(TIMER)
+        old_timer, old_config = timer.read_bytes(), self.info.read_bytes()
+        new_settings = {**self.settings, 'schedule': schedule, 'retention': args.retention}
+        template = self.current / 'deploy/templates' / TIMER
+        try:
+            atomic(timer, render(template, {'SCHEDULE': schedule}), 0o644)
+            atomic(self.info, json.dumps(new_settings, indent=2) + '\n')
+            systemctl('daemon-reload')
+            systemctl('restart', TIMER)
+        except Exception:
+            atomic(timer, old_timer, 0o644)
+            atomic(self.info, old_config)
+            systemctl('daemon-reload', ok=False)
+            systemctl('restart', TIMER, ok=False)
+            raise
+        print('已更新本站加密备份计划。')
+
+    def restore_copy(self, source, target, release=None):
+        self.cli('backup:restore', source, target, release=release, timeout=600)
+        self.cli('db:verify', database=target, release=release)
+        self.ledger(database=target, release=release)
+
+    def change(self, candidate, *, migrate, ca=None):
+        old = self.current.resolve(strict=True)
+        require(candidate != old, '目标就是当前版本。')
+        manifest(candidate)
+        preflight(self.settings, self.base)
+        if not migrate:
+            self.cli('db:verify', release=candidate)
+        self.backup(release=candidate if migrate else None)
+        self.stop()
+        self.backup()
+        try:
+            self.cli('db:migrate' if migrate else 'db:verify', release=candidate)
+            self.select(candidate)
+            self.prepare_files()
+            self.start()
+            self.maintenance.unlink(missing_ok=True)
+            self.check_web(ca)
+        except Exception:
+            # Keep ingress closed and never put a backup over current business records.
+            self.stop()
+            if self.php('metpoker', 'db:verify', release=old, ok=False).returncode == 0:
+                self.select(old)
+                self.prepare_files()
+                self.start()
+                print('旧版本与当前数据库兼容，已恢复旧版本并保留维护状态。', file=sys.stderr)
+            raise
+
+    def restore(self, source, confirm):
+        require(confirm is None or confirm == 'RESTORE', '正式切换需要 --activate RESTORE。')
+        source = Path(source).resolve(strict=True)
+        require(source.parent == self.backups and source.suffix == '.mpbk', '将加密备份放入本实例 backups 后再恢复。')
+        target = self.data / ('restored-' + secrets.token_hex(8) + '.sqlite')
+        self.restore_copy(source, target)
+        print('隔离恢复完成 ' + str(target))
+        if confirm is None:
+            return
+        self.stop()
+        self.backup(rotate=False)
+        # Checkpoint both stopped databases before a same-filesystem atomic replacement.
+        for path in (self.database, target):
+            with sqlite3.connect(str(path), isolation_level=None) as db:
+                require(db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0, 'SQLite 检查点尚有占用。')
+            db.close()
+            for suffix in ('-wal', '-shm', '-journal'):
+                Path(str(path) + suffix).unlink(missing_ok=True)
+        parked = self.data / ('before-restore-' + secrets.token_hex(8) + '.sqlite')
+        os.link(self.database, parked)
+        os.replace(target, self.database)
+        print('切换前数据库保留于 ' + str(parked))
+        self.start()
+        self.maintenance.unlink(missing_ok=True)
+
+    def install(self, args, config):
+        if self.info.exists():
+            self.read()
+            if args.domain:
+                require(args.domain == self.settings['domain'], '安装参数与已有实例域名冲突。')
+        else:
+            self.settings = config
+            atomic(self.info, json.dumps(config, indent=2) + '\n')
+        candidate = self.stage(args)
+        if self.current.is_symlink():
+            require(self.current.resolve(strict=True) == candidate, '已有不同版本，请使用 update。')
+        else:
+            self.select(candidate)
+        if (self.config / 'installed').is_file():
+            self.status()
+            return
+        config = self.settings
+        try:
+            user = pwd.getpwnam(config['user'])
+        except KeyError:
+            command('useradd', '--system', '--user-group', '--no-create-home', '--home-dir', '/nonexistent',
+                    '--shell', '/usr/sbin/nologin', config['user'])
+            user = pwd.getpwnam(config['user'])
+        require(0 < user.pw_uid < 1000 and user.pw_shell.endswith('/nologin') and user.pw_name != config['nginx_user'],
+                '应用运行用户须为独立的禁止登录系统账号。')
+        self.prepare_files()
+        key = self.data / 'app.key'
+        if not key.exists():
+            require(not self.database.exists(), '已有数据库但缺少密钥，禁止生成替代密钥。')
+            self.cli('key:create')
+        self.cli('db:migrate')
+        with sqlite3.connect(self.database.as_uri() + '?mode=ro', uri=True) as database:
+            has_admin = database.execute("SELECT 1 FROM accounts WHERE role='admin' LIMIT 1").fetchone()
+        database.close()
+        if not has_admin:
+            username = args.admin or input('首管理员用户名：').strip()
+            nickname = args.nickname or input('首管理员昵称 [管理员]：').strip() or '管理员'
+            if args.password_stdin:
+                password = sys.stdin.buffer.readline(81).rstrip(b'\r\n')
+            else:
+                with warnings.catch_warnings():
+                    warnings.simplefilter('error', getpass.GetPassWarning)
+                    try:
+                        password = getpass.getpass('首管理员密码：').encode()
+                    except getpass.GetPassWarning as error:
+                        raise RuntimeError('无法禁用密码回显，请使用交互式终端。') from error
+            require(0 < len(password) <= 72, '管理员密码须满足 6 字符及 72 UTF-8 字节政策。')
+            self.cli('admin:create', username, nickname, data=password + b'\n')
+            del password
+        mapping = self.data / 'bot-roles.json'
+        if not mapping.is_file():
+            roles = ['tight_passive', 'tight_aggressive', 'loose_passive', 'loose_aggressive', 'bluffer', 'balanced'] * 2
+            secrets.SystemRandom().shuffle(roles)
+            atomic(mapping, json.dumps({f'slot-{index:02}': role for index, role in enumerate(roles, 1)}))
+            os.chown(mapping, user.pw_uid, user.pw_gid)
+        self.cli('bots:init', data=mapping.read_bytes())
+        self.maintenance.touch(mode=0o644, exist_ok=True)
+        try:
+            self.start()
+            systemctl('enable', AUTHORITY, FPM)
+            systemctl('enable', '--now', TIMER)
+        except Exception:
+            systemctl('stop', AUTHORITY, FPM, TIMER, ok=False)
+            systemctl('disable', AUTHORITY, FPM, TIMER, ok=False)
+            raise
+        atomic(self.config / 'installed', 'initialized\n')
+        self.maintenance.unlink(missing_ok=True)
+        print(f'https://{config["domain"]}  宝塔站点配置片段 {self.base / "nginx-site.conf"}')
+        print('接入本站 HTTPS 配置并通过 nginx -t 后，运行 doctor --web。')
+
+    def status(self):
+        version = self.current.resolve(strict=True).name
+        print(f'版本 {version} 维护模式 {self.maintenance.exists()}')
+        result = self.php('realtime', 'status', ok=False, timeout=5)
+        if result.returncode == 0:
+            print(result.stdout.decode().strip())
+        self.cli('db:verify')
+        require(active(AUTHORITY) and active(FPM) and result.returncode == 0 and json.loads(result.stdout)['ready']
+                and not self.maintenance.exists(), '实例当前未就绪。')
+        fastcgi_check(self.current / 'backend/public/index.php')
+
+
+def settings(args, base):
+    domain = args.domain or input('HTTPS 域名：').strip()
+    require(HOST.fullmatch(domain), '请输入不带协议、端口和路径的完整 HTTPS 域名。')
+    require(all(1024 <= port <= 65535 for port in (args.ws_port, args.ipc_port)) and args.ws_port != args.ipc_port,
+            'WS 和 IPC 须使用不同的合法内部端口。')
+    require(USER.fullmatch(args.user) and USER.fullmatch(args.nginx_user), '运行账号无效。')
+    pwd.getpwnam(args.nginx_user)
+    php = args.php or shutil.which('php')
+    require(php, '找不到 PHP CLI。可用 --php 指定现有安装。')
+    php = str(Path(php).resolve(strict=True))
+    version = '.'.join(php_probe(php)['php'].split('.')[:2])
+    fpm = args.fpm or next((str(path) for path in (Path(php).parent.parent / 'sbin/php-fpm',
+                            Path('/usr/sbin/php-fpm' + version)) if path.is_file()), None)
+    require(fpm, '找不到同版本 PHP-FPM，可用 --fpm 指定现有安装。')
+    return {'instance': str(base), 'domain': domain, 'php': str(canonical(php)),
+            'fpm': str(canonical(str(Path(fpm).resolve(strict=True)))), 'user': args.user, 'nginx_user': args.nginx_user,
+            'ws': args.ws_port, 'ipc': args.ipc_port, 'retention': args.retention,
+            'schedule': calendar(args.backup_time, args.retention)}
+
+
+def main():
+    if len(sys.argv) == 4 and sys.argv[1] == 'unit-drain':
+        drain_unit(*sys.argv[2:])
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--base', default='/opt/metpoker')
+    subs = parser.add_subparsers(dest='action', required=True)
+    install, verify, update = (subs.add_parser(name) for name in ('install', 'verify', 'update'))
+    for package in (install, verify, update):
+        package.add_argument('package', type=Path)
+        package.add_argument('--sha256', required=True)
+    update.add_argument('--ca-file')
+    for action in ('status', 'start', 'stop', 'restart', 'logs', 'backup'):
+        subs.add_parser(action)
+    policy = subs.add_parser('backup-policy')
+    policy.add_argument('--at', required=True)
+    policy.add_argument('--retention', type=int, required=True)
+    install.add_argument('--domain')
+    install.add_argument('--php')
+    install.add_argument('--fpm')
+    install.add_argument('--user', default='metpoker')
+    install.add_argument('--nginx-user', default='www')
+    install.add_argument('--ws-port', type=int, default=18790)
+    install.add_argument('--ipc-port', type=int, default=18791)
+    install.add_argument('--admin')
+    install.add_argument('--nickname')
+    install.add_argument('--password-stdin', action='store_true')
+    install.add_argument('--retention', type=int, default=14)
+    install.add_argument('--backup-time', default='03:20')
+    doctor = subs.add_parser('doctor')
+    doctor.add_argument('--web', action='store_true')
+    doctor.add_argument('--ca-file')
+    rollback = subs.add_parser('rollback')
+    rollback.add_argument('revision')
+    rollback.add_argument('--ca-file')
+    restore = subs.add_parser('restore')
+    restore.add_argument('backup', type=Path)
+    restore.add_argument('--activate')
+    args = parser.parse_args()
+    if args.action == 'verify':
+        with tempfile.TemporaryDirectory(prefix='metpoker-verify-') as path:
+            print(unpack(args.package, args.sha256, Path(path)))
+        return
+    require(os.geteuid() == 0 and sys.platform.startswith('linux'), '实例管理需要 Linux root 权限。')
+    os.umask(0o022)
+    instance = Instance(canonical(args.base))
+    config = None
+    if args.action == 'install':
+        require(SUM.fullmatch(args.sha256) and hash_file(args.package) == args.sha256, '部署包 SHA-256 不匹配。')
+        if not instance.info.exists():
+            config = settings(args, instance.base)
+            free_user(config['user'])
+            for unit in UNITS:
+                instance.own(unit)
+            preflight(config, instance.base, idle=True)
+        instance.initialize_directory()
+    else:
+        instance.read()
+    with instance.operation(args.action):
+        if args.action == 'install':
+            instance.install(args, config)
+        elif args.action in ('start', 'restart'):
+            if args.action == 'restart':
+                instance.stop()
+            instance.start()
+            instance.maintenance.unlink(missing_ok=True)
+        elif args.action in ('stop', 'status', 'backup'):
+            getattr(instance, args.action)()
+        elif args.action == 'backup-policy':
+            instance.backup_policy(args)
+        elif args.action == 'doctor':
+            print(json.dumps(preflight(instance.settings, instance.base)))
+            instance.status()
+            print(json.dumps(instance.ledger()))
+            if args.web:
+                instance.check_web(args.ca_file)
+        elif args.action == 'logs':
+            output = command('journalctl', '-u', AUTHORITY, '-u', FPM, '-u', 'metpoker-backup.service',
+                             '-n', '80', '--no-pager').stdout
+            sys.stdout.buffer.write(output)
+            operations = instance.config / 'operations.jsonl'
+            if operations.is_file():
+                sys.stdout.buffer.write(b''.join(operations.read_bytes().splitlines(keepends=True)[-20:]))
+        elif args.action == 'update':
+            instance.change(instance.stage(args), migrate=True, ca=args.ca_file)
+        elif args.action == 'rollback':
+            require(SHA.fullmatch(args.revision), '回退需要已安装版本的完整 SHA。')
+            instance.change(instance.releases / args.revision, migrate=False, ca=args.ca_file)
+        elif args.action == 'restore':
+            instance.restore(args.backup, args.activate)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError, tarfile.TarError, sqlite3.Error) as error:
+        print(f'MetPoker 操作停止。{error}', file=sys.stderr)
+        sys.exit(1)

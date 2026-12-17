@@ -31,13 +31,15 @@ final class RealtimeLoad
     private int $illegalAccepted = 0;
     private int $unexpectedDisconnects = 0;
     private bool $readDetails = false;
+    private ?string $caFile = null;
     private array $detailLatency = [];
     private int $detailBytes = 0;
     private int $nextDetailRead = 0;
     private array $exercise = ['spectator_sync' => false, 'invalid_rejected' => false, 'reconnected' => false, 'reconnect_restored' => false,
         'top_up_requested' => false, 'top_up_applied' => false, 'leave_requested' => false, 'leave_applied' => false, 'reseated' => false];
 
-    public function run(int $warmup, int $seconds, int $minimum, int $seed, bool $example = false, bool $readDetails = false): array
+    public function run(int $warmup, int $seconds, int $minimum, int $seed, bool $example = false,
+        bool $readDetails = false, bool $productionTopology = false): array
     {
         $this->readDetails = $readDetails;
         mt_srand($seed);
@@ -59,18 +61,26 @@ final class RealtimeLoad
             SqliteStore::createExclusiveFile($keyFile);
             file_put_contents($keyFile, bin2hex($key));
             [$http, $otherHttp, $ws, $ipc] = $this->ports();
-            $origin = 'http://127.0.0.1:' . $http;
+            $origin = ($productionTopology ? 'https://localhost:' : 'http://127.0.0.1:') . $http;
             $environment = array_replace(getenv(), [
                 'METPOKER_DB' => $this->database, 'METPOKER_KEY_FILE' => $keyFile, 'METPOKER_ENV' => 'testing',
                 'METPOKER_TEST_LOOPBACK' => '1', 'METPOKER_ORIGIN' => $origin, 'METPOKER_WS_PORT' => (string) $ws,
                 'METPOKER_IPC_PORT' => (string) $ipc, 'METPOKER_LOAD_METRICS' => $this->directory . '/metrics.jsonl',
                 'METPOKER_WS_CERT' => '', 'METPOKER_WS_PRIVATE_KEY' => '',
+                'METPOKER_WS_TLS_TERMINATED' => $productionTopology ? '1' : '',
             ]);
             [$credentials, $bots] = $this->seedAccounts();
             $assetBaseline = $this->services->funds->verifyAccounting()['issued_total'];
             $this->start('authority', [PHP_BINARY, __DIR__ . '/Support/realtime-load-worker.php', 'start'], $environment);
-            foreach ([$http, $otherHttp] as $index => $port) {
-                $this->start('http-' . $index, [PHP_BINARY, '-S', '127.0.0.1:' . $port, '-t', 'public', 'public/index.php'], $environment);
+            if ($productionTopology) {
+                $this->start('nginx-fpm', ['bash', dirname(__DIR__, 2) . '/deploy/tests/load-front.sh',
+                    $this->directory, (string) $http, (string) $otherHttp, (string) $ws], $environment);
+                $this->caFile = $this->directory . '/load-ca.pem';
+                $ws = $http;
+            } else {
+                foreach ([$http, $otherHttp] as $index => $port) {
+                    $this->start('http-' . $index, [PHP_BINARY, '-S', '127.0.0.1:' . $port, '-t', 'public', 'public/index.php'], $environment);
+                }
             }
             $bridge = new BridgeClient('127.0.0.1:' . $ipc, new BridgeCodec($this->services->bridgeKey));
             $worker = $this->awaitWorker($bridge);
@@ -96,6 +106,13 @@ final class RealtimeLoad
             $cleanup['remaining_escrow'] = $accounting['escrow_total'];
             $report = $this->report($worker, $seed, $warmup, $seconds, $minimum, $measure, $finish, $accounting, $cleanup, $assetBaseline);
             $report['settled_formal_hands_before_shutdown'] = $settledDuringRun;
+            $report['transport'] = $productionTopology ? 'nginx-https-fpm-wss' : 'loopback-http-ws';
+            if ($productionTopology) {
+                foreach (['nginx', 'fpm', 'authority'] as $process) {
+                    $report['process_group_peak_rss_kib'][$process] = (int) file_get_contents($this->directory . '/rss-' . $process . '.txt');
+                }
+                $report['sqlite_peak_allocated_kib'] = (int) file_get_contents($this->directory . '/sqlite-peak-kib.txt');
+            }
             if ($readDetails) {
                 $report['detail_latency_ms'] = self::percentiles($this->detailLatency);
                 $report['detail_peak_bytes'] = $this->detailBytes;
@@ -155,7 +172,7 @@ final class RealtimeLoad
     {
         for ($index = 0; $index < $count; ++$index) {
             $kind = $index < 2 ? 'normal' : 'practice';
-            $http = new WireHttpClient($primary, $origin);
+            $http = new WireHttpClient($primary, $origin, $this->caFile);
             self::data($http->login($credentials[5 * $index][0], $credentials[5 * $index][1]), 'owner login');
             $room = self::data($http->request('POST', '/rooms', ['type' => $kind, 'pause_next_hand' => true]), 'create')['room_id'];
             for ($seat = 4; $seat <= 6; ++$seat) {
@@ -166,7 +183,7 @@ final class RealtimeLoad
             $this->rooms[$room] = ['owner' => $http, 'index' => $index, 'kind' => $kind, 'state' => [], 'hand' => []];
             for ($i = 0; $i < 5; ++$i) {
                 $identity = $credentials[5 * $index + $i];
-                $member = $i === 0 ? $http : new WireHttpClient($i % 2 === 1 ? $secondary : $primary, $origin);
+                $member = $i === 0 ? $http : new WireHttpClient($i % 2 === 1 ? $secondary : $primary, $origin, $this->caFile);
                 if ($i !== 0) {
                     self::data($member->login($identity[0], $identity[1]), 'member login');
                     self::data($member->request('POST', '/rooms/' . $room . '/join', ['spectator' => $i >= 3]), 'join');
@@ -191,7 +208,7 @@ final class RealtimeLoad
     private function socket(WireHttpClient $http, string $room, int $port, string $origin): WireWebSocketClient
     {
         $ticket = self::data($http->request('POST', '/rooms/' . $room . '/ws-tickets', []), 'ticket')['ticket'];
-        $socket = new WireWebSocketClient($port, $origin);
+        $socket = new WireWebSocketClient($port, $origin, $this->caFile);
         $socket->send(['type' => 'session.authenticate', 'room_id' => $room, 'payload' => ['ticket' => $ticket]]);
         $message = $socket->waitFor('room.snapshot');
         $this->rooms[$room]['state'] = $message['payload'];
@@ -577,8 +594,9 @@ final class RealtimeLoad
     }
 }
 
-$options = getopt('', ['warmup:', 'seconds:', 'min-actions:', 'seed:', 'example', 'detail-reads']);
+$options = getopt('', ['warmup:', 'seconds:', 'min-actions:', 'seed:', 'example', 'detail-reads', 'production-topology']);
 $result = (new RealtimeLoad())->run((int) ($options['warmup'] ?? 30), (int) ($options['seconds'] ?? 360),
-    (int) ($options['min-actions'] ?? 500), (int) ($options['seed'] ?? 20261202), isset($options['example']), isset($options['detail-reads']));
+    (int) ($options['min-actions'] ?? 500), (int) ($options['seed'] ?? 20261202), isset($options['example']),
+    isset($options['detail-reads']), isset($options['production-topology']));
 fwrite(STDOUT, json_encode($result, JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT) . PHP_EOL);
 exit($result['passed'] ? 0 : 1);

@@ -1,0 +1,123 @@
+name: MetPoker Phase 4A candidate
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/phase-4a-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: mbstring, openssl, pdo_sqlite, sqlite3, sodium, pcntl, posix
+          tools: composer:v2
+          coverage: none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: PHP constraints, audit, and full test matrix
+        working-directory: backend
+        env:
+          COMPOSER_PROCESS_TIMEOUT: '1200'
+        run: |
+          php -v
+          php --ini
+          php -m
+          php -r 'echo PHP_INT_SIZE, " ", SQLite3::version()["versionString"], PHP_EOL;'
+          composer validate --strict --check-lock
+          composer install --no-interaction --prefer-dist
+          composer check-platform-reqs
+          composer audit
+          find src bin public tests -type f -name '*.php' -print0 | xargs -0 -n 1 php -l >/dev/null
+          composer test
+          composer scenarios
+          composer bots:simulate > "$RUNNER_TEMP/bots.json"
+      - name: Frontend audit, build, and full Chromium suite
+        working-directory: frontend
+        run: |
+          npm ci
+          npm audit
+          npm run typecheck
+          npm test
+          npm run build
+          npx playwright install --with-deps chromium
+          npm run e2e -- --retries=0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-regression-reports
+          path: ${{ runner.temp }}/bots.json
+
+  linux-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: mbstring, openssl, pdo_sqlite, sqlite3, sodium, pcntl, posix
+          tools: composer:v2
+          coverage: none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Isolated Ubuntu runner prerequisites
+        run: |
+          cat /etc/os-release
+          php -v
+          php --ini
+          command -v php
+          sudo apt-get update -q
+          sudo apt-get install -y nginx php8.2-fpm libnss3-tools
+          sudo systemctl stop nginx php8.2-fpm
+          /usr/sbin/php-fpm8.2 -v
+          /usr/sbin/php-fpm8.2 -i | grep -E 'PHP Version|Configuration File|sqlite|mbstring|sodium|openssl'
+          nginx -v
+          nproc; free -m; df -h /opt
+      - name: Build and test immutable production package
+        run: |
+          (cd frontend && npm ci && npx playwright install --with-deps chromium)
+          python3 deploy/build.py --out "$RUNNER_TEMP/metpoker-package"
+          package="$RUNNER_TEMP/metpoker-package/metpoker-$GITHUB_SHA.tar.gz"
+          (cd "$(dirname "$package")" && sha256sum -c "$(basename "$package").sha256")
+          python3 deploy/metpoker verify "$package" --sha256 "$(sha256sum "$package" | cut -d ' ' -f1)"
+          python3 deploy/tests/archive-check.py "$package"
+          bash deploy/tests/native-smoke.sh "$package" | tee "$RUNNER_TEMP/native-smoke.log"
+      - name: Real Nginx HTTPS, FPM, and WSS load and long run
+        working-directory: backend
+        run: |
+          composer install --no-interaction --prefer-dist
+          cd ../frontend
+          npm run build
+          cd ../backend
+          cpus=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')
+          taskset -c "$cpus" php tests/run-realtime-load.php --production-topology > "$RUNNER_TEMP/load-360.json"
+          cat "$RUNNER_TEMP/load-360.json"
+          taskset -c "$cpus" php tests/run-realtime-load.php --production-topology --seconds=1800 --min-actions=2500 > "$RUNNER_TEMP/load-1800.json"
+          cat "$RUNNER_TEMP/load-1800.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-linux-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/native-smoke.log
+            ${{ runner.temp }}/load-360.json
+            ${{ runner.temp }}/load-1800.json
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: metpoker-candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/metpoker-package/*

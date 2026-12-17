@@ -27,7 +27,8 @@ final class ServerRuntime
         $database = RuntimePaths::outsidePublic(Services::requiredEnv('METPOKER_DB'));
         $runtimePath = realpath($database) ?: $database;
         Worker::$pidFile = $runtimePath . '.realtime.pid';
-        Worker::$logFile = $runtimePath . '.realtime.log';
+        $log = getenv('METPOKER_REALTIME_LOG');
+        Worker::$logFile = $log === false || $log === '' ? $runtimePath . '.realtime.log' : RuntimePaths::outsidePublic($log);
         $worker = new Worker();
         $worker->name = 'metpoker-authority';
         $worker->count = 1;

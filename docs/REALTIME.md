@@ -19,6 +19,8 @@ php bin/realtime.php start
 
 ## 进程与桥接
 
+宝塔 Linux 安装由独立 systemd 服务启动单权威进程。内部桥和 WS 端口通过实例预检确认，只绑定回环地址。`METPOKER_REALTIME_LOG` 可指定 Web 根之外的运行日志，省略则沿用数据库旁的默认文件。[部署手册](DEPLOYMENT_QUICKSTART.md)
+
 Workerman 顶层只有一个 `count=1` 的权威 Worker。其回调取得 SQLite 文件对应的 `flock`，校验迁移并完成恢复，随后在同一个 PID 内建立 WS 与 127.0.0.1 文本帧桥接监听。第二权威不能接管同一个文件。`db:migrate` 和 `hand:void` 也须持有此锁。
 
 HTTP 进程校验 Origin、当前 Cookie 主体、CSRF、请求 ID 和字段，随后在 SQLite 写事务外等待桥接。桥接使用主密钥独立派生的 XChaCha20-Poly1305 认证加密密钥，方向、请求关联号和短期限参与验证。每连接一条请求。worker 再查原会话和业务权限。进程不可用或恢复中返回 `SERVICE_RECOVERING`，HTTP 不直接修改活跃桌。[API 契约](API_CONTRACT.md)

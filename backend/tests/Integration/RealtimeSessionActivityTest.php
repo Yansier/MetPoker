@@ -14,6 +14,7 @@ use MetPoker\Application\Realtime\RoomAuthority;
 use MetPoker\Application\Realtime\RoomService;
 use MetPoker\Application\Realtime\Tickets;
 use MetPoker\Infrastructure\Persistence\SqliteStore;
+use MetPoker\Infrastructure\Persistence\MigrationRunner;
 use MetPoker\Infrastructure\PhaseTwo\Services;
 use MetPoker\Tests\Support\IdentityClock;
 use MetPoker\Tests\Support\SeededRandomSource;
@@ -37,13 +38,14 @@ final class RealtimeSessionActivityTest extends TestCase
 
     protected function setUp(): void
     {
-        $fixture = SqliteStore::temporary(sys_get_temp_dir());
+        $this->store = $fixture = SqliteStore::temporary(sys_get_temp_dir());
         $this->database = $fixture->path;
+        $this->clock = new IdentityClock();
+        // Deployment migrates offline before opening the authority's 100 ms transaction connection.
+        (new MigrationRunner($fixture, Services::migrationDirectory(), $this->clock))->migrate();
         $fixture->close();
         $this->store = $store = SqliteStore::open($this->database, realtime: true);
-        $this->clock = new IdentityClock();
         $this->services = $services = new Services($store, random_bytes(32), $this->clock);
-        $services->migrations->migrate();
         $this->password = bin2hex(random_bytes(16));
         $services->identity->bootstrapAdmin('activity_owner', 'Owner', $this->password);
         $this->owner = $this->login();

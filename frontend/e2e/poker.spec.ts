@@ -36,9 +36,22 @@ async function pageFor(browser: Browser, user?: User, defaultSettlement = false)
   return page
 }
 async function login(page: Page, user: User) {
-  await page.getByLabel('用户名').fill(user.username)
-  await page.getByLabel('密码', { exact: true }).fill(user.password)
-  await page.getByRole('button', { name: '登录', exact: true }).last().click()
+  async function submit() {
+    await page.getByLabel('用户名').fill(user.username)
+    await page.getByLabel('密码', { exact: true }).fill(user.password)
+    const receipt = page.waitForResponse(response => response.url().endsWith('/api/v1/auth/login') && response.request().method() === 'POST')
+    await page.getByRole('button', { name: '登录', exact: true }).last().click()
+    return receipt
+  }
+  let response = await submit()
+  if (response.status() === 429) {
+    const seconds = Number(response.headers()['retry-after'])
+    expect(seconds).toBeGreaterThan(0)
+    expect(seconds).toBeLessThanOrEqual(60)
+    await new Promise(resolve => setTimeout(resolve, seconds * 1000 + 100))
+    response = await submit()
+  }
+  expect(response.status()).toBe(200)
   await expect(page.getByRole('heading', { name: '游戏大厅' })).toBeVisible()
 }
 async function call<T = Record<string, unknown>>(page: Page, path: string, method = 'GET', body?: Record<string, unknown>,
@@ -323,6 +336,7 @@ test('真人与机器人混合，旁观隔离、重连和排队追加离座终�
   expect(faults.get(admin)).toEqual([])
   expect(faults.get(peer)).toEqual([])
   expect(faults.get(spectator)).toEqual([])
+  await resolveHand(admin, id, [admin], [/^弃牌$/, /^过牌$/])
   await cleanup(admin, id)
   await Promise.all([fixtureAdmin, admin, peer, spectator].map(page => page.context().close()))
 })
