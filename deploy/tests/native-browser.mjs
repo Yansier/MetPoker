@@ -9,15 +9,20 @@ const page = await context.newPage()
 const origin = 'https://metpoker.test'
 
 async function call(path, method = 'GET', data) {
-  const headers = { Origin: origin }
+  const headers = {}
   if (method !== 'GET') {
     const csrf = (await context.cookies()).find(cookie => cookie.name === 'metpoker_csrf')
     headers['X-Request-ID'] = crypto.randomUUID()
     headers['X-CSRF-Token'] = csrf.value
   }
-  const response = await page.request.fetch(origin + '/api/v1' + path, { method, data, headers })
-  assert.equal(response.ok(), true, method + ' ' + path + ' ' + response.status())
-  return (await response.json()).data
+  const result = await page.evaluate(async ({ path, method, data, headers }) => {
+    const body = method === 'GET' ? undefined : JSON.stringify(data ?? {})
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    const response = await fetch('/api/v1' + path, { method, body, headers })
+    return { ok: response.ok, status: response.status, payload: await response.json() }
+  }, { path, method, data, headers })
+  assert.equal(result.ok, true, method + ' ' + path + ' ' + result.status)
+  return result.payload.data
 }
 
 try {

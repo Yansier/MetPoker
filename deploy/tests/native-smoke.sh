@@ -5,7 +5,9 @@ set -euo pipefail
 package=$(realpath "$1")
 root=$(cd "$(dirname "$0")/../.." && pwd)
 directory=$(mktemp -d)
-base=/opt/metpoker-4a-$(basename "$directory" | tr -cd '[:alnum:]')
+parent=$(sudo mktemp -d /var/lib/metpoker-4a-test.XXXXXXXX)
+sudo chmod 755 "$parent"
+base="$parent/instance"
 operator="$root/deploy/metpoker"
 domain=metpoker.test
 password=$(openssl rand -hex 16)
@@ -36,13 +38,13 @@ resources() {
   df -k "$base" | tail -1
 }
 
-mkdir "$directory/occupied"
-touch "$directory/occupied/foreign-file"
-if sudo python3 "$operator" --base "$directory/occupied" install "$package" --sha256 "$digest" \
+sudo mkdir "$parent/occupied"
+sudo touch "$parent/occupied/foreign-file"
+if sudo python3 "$operator" --base "$parent/occupied" install "$package" --sha256 "$digest" \
     --domain "$domain" --nginx-user www-data --php "$php" --fpm "$fpm"; then
   echo 'Existing foreign directory was accepted'; exit 1
 fi
-test -f "$directory/occupied/foreign-file"
+sudo test -f "$parent/occupied/foreign-file"
 if run install "$package" --sha256 "$(printf '0%.0s' {1..64})" --domain "$domain"; then
   echo 'Wrong checksum was accepted'; exit 1
 fi

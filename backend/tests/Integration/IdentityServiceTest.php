@@ -37,8 +37,11 @@ final class IdentityServiceTest extends TestCase
         if (!isset($this->path)) {
             return;
         }
+        $this->store->close();
         unset($this->fixture, $this->store);
         foreach ([$this->path . '-wal', $this->path . '-shm', $this->path] as $file) {
+            // SQLite can remove the sidecars on last close while PHP retains an earlier stat result.
+            clearstatcache(true, $file);
             if (is_file($file)) {
                 unlink($file);
             }
