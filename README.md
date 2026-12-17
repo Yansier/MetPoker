@@ -4,7 +4,7 @@ MetPoker 是面向个人和少量朋友的私人网页端无限注德州扑克�
 
 ## 当前状态
 
-Phase 3B.2 已通过所有者最终验收。Phase 4A 进行生产候选和部署验收。[前端与本地预览](docs/FRONTEND.md) · [宝塔快速安装](docs/DEPLOYMENT_QUICKSTART.md) · [Phase 4A 报告](docs/reviews/PHASE_4A_REPORT.md)
+Phase 4A 已交付，等待 Met 最终复审。[前端与本地预览](docs/FRONTEND.md) · [宝塔快速安装](docs/DEPLOYMENT_QUICKSTART.md) · [Phase 4A 验收与生产候选](docs/reviews/PHASE_4A_REPORT.md)
 
 ## 技术栈
 

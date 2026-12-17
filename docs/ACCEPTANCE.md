@@ -158,6 +158,7 @@ Phase 1C.1 验证单挑河牌私有皇家同花顺、公牌皇家同花顺和平
 
 ### Phase 4A 生产候选验证
 
+- 通过隔离 Ubuntu 24.04 上真实 PHP 8.2 CLI/FPM、systemd、Nginx HTTPS/WSS、首次与重复安装、强杀恢复、更新回退和加密正式恢复验收。两档生产拓扑负载均通过，制品对应通过验收的确定 Git 提交。[实际结果与 SHA-256](reviews/PHASE_4A_REPORT.md)
 - 在真实 Ubuntu、64 位 PHP 8.2、PHP-FPM、Nginx TLS 和单权威 Workerman 上运行部署及更新、回退、备份和隔离恢复。确认网站子路由、同源 HTTPS/WSS、访问边界及筹码守恒。
 - 应用低限版本跑全量 PHP 和 Chromium 回归。Linux 生产协议拓扑使用原有 20 连接、4 个六人房、30 秒预热、360 秒测量和至少 500 次提交动作，再连续运行至少 30 分钟。保持原所有延迟、队列、隐私及资金阈值。
 - 构建候选包时核对锁文件、依赖审计、包内容与两层校验。完整验收证据和剩余项见 [Phase 4A 报告](reviews/PHASE_4A_REPORT.md)。
